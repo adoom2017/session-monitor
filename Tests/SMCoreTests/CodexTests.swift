@@ -169,6 +169,28 @@ import Testing
     #expect(CodexRolloutIndex.find(for: byDirectory, after: Date().addingTimeInterval(60), root: root) == nil)
   }
 
+  @Test func rolloutIndexPrunesHistoricalDateDirectories() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "sm-codex-prune-\(UUID().uuidString.prefix(8))")
+    let oldDay = root.appendingPathComponent("2025/01/01")
+    let today = Calendar.current.dateComponents([.year, .month, .day], from: Date())
+    let todayPath = String(
+      format: "%04d/%02d/%02d", today.year ?? 2026, today.month ?? 1, today.day ?? 1)
+    let newDay = root.appendingPathComponent(todayPath)
+    try FileManager.default.createDirectory(at: oldDay, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: newDay, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let oldFile = oldDay.appendingPathComponent("rollout-old.jsonl")
+    let newFile = newDay.appendingPathComponent("rollout-new.jsonl")
+    try Data("{}".utf8).write(to: oldFile)
+    try Data("{}".utf8).write(to: newFile)
+
+    let since = Date().addingTimeInterval(-3600)
+    let recent = CodexRolloutIndex.recentRollouts(root: root, since: since)
+    #expect(recent.map(\.lastPathComponent) == ["rollout-new.jsonl"])
+  }
+
   @Test @MainActor func scannedRowsStayUntilProcessExitsAndYieldToHooks() throws {
     let store = SessionStore()
     let process = CodexProcess(pid: getpid(), tty: "/dev/ttys023", cwd: "/work/p", startTime: nil)

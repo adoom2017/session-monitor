@@ -16,9 +16,25 @@ public struct ClaudeSource: AgentSource {
     try HookNormalizer.normalize(e, kind: kind)
   }
 
+  private enum HookCache {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var entry: (path: String, mtime: Date?, installed: Bool)?
+
+    static func isInstalled(home: URL) -> Bool {
+      let settingsURL = home.appendingPathComponent(".claude/settings.json")
+      let mtime = (try? settingsURL.resourceValues(forKeys: [.contentModificationDateKey]))?
+        .contentModificationDate
+      if let cached = lock.withLock({ entry }), cached.path == settingsURL.path, cached.mtime == mtime {
+        return cached.installed
+      }
+      let installed = HookInstaller(agent: .claude, home: home).status() == .installed
+      lock.withLock { entry = (settingsURL.path, mtime, installed) }
+      return installed
+    }
+  }
+
   public func reconcile(store: SessionStore) async throws {
-    await store.setClaudeHooksInstalled(
-      HookInstaller(agent: .claude, home: home).status() == .installed)
+    await store.setClaudeHooksInstalled(HookCache.isInstalled(home: home))
     let report = try ClaudeSessionFileScanner.scanReport(
       directory: home.appendingPathComponent(".claude/sessions"))
     let files = report.files

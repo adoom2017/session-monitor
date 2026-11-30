@@ -2,6 +2,7 @@ import AppKit
 import SMCore
 import ServiceManagement
 import SwiftUI
+import UniformTypeIdentifiers
 import UserNotifications
 
 enum AppInfo {
@@ -30,12 +31,12 @@ struct SettingsActions {
   let openDataDirectory: () -> Void
   let report: (any Error, String) -> Void
   let remote: RemoteAccess
-  let quotaWidget: AgyQuotaWidgetPreferences
+  let panel: PanelPreferences
 }
 
 /// One settings tab, shown in the window's toolbar (see AppDelegate.makeSettingsWindow).
 enum SettingsTab: String, CaseIterable {
-  case integration, notifications, phone, general, about
+  case integration, notifications, phone, general, pet, about
 
   var title: String {
     switch self {
@@ -43,6 +44,7 @@ enum SettingsTab: String, CaseIterable {
     case .notifications: "通知"
     case .phone: "手机"
     case .general: "通用"
+    case .pet: "宠物"
     case .about: "关于"
     }
   }
@@ -52,6 +54,7 @@ enum SettingsTab: String, CaseIterable {
     case .notifications: "bell.badge"
     case .phone: "iphone"
     case .general: "gearshape"
+    case .pet: "pawprint.fill"
     case .about: "info.circle"
     }
   }
@@ -61,7 +64,8 @@ enum SettingsTab: String, CaseIterable {
     case .integration: AnyView(IntegrationSettings(actions: actions))
     case .notifications: AnyView(NotificationSettings(actions: actions))
     case .phone: AnyView(PhoneSettings(remote: actions.remote))
-    case .general: AnyView(GeneralSettings(actions: actions, quotaWidget: actions.quotaWidget))
+    case .general: AnyView(GeneralSettings(actions: actions))
+    case .pet: AnyView(PetSettings(actions: actions, panel: actions.panel))
     case .about: AnyView(AboutSettings())
     }
   }
@@ -402,25 +406,11 @@ struct NotificationSettings: View {
 
 struct GeneralSettings: View {
   let actions: SettingsActions
-  @Bindable var quotaWidget: AgyQuotaWidgetPreferences
   @AppStorage(AppDelegate.detachedActionKey) private var detachedAction = ""
   @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
 
   var body: some View {
     Form {
-      Section {
-        SettingsRow(title: "Antigravity 额度小组件", detail: "独立显示剩余用量与重置倒计时") {
-          Toggle("Antigravity 额度小组件", isOn: $quotaWidget.visible).labelsHidden()
-        }
-        SettingsRow(title: "小组件层级", detail: "选择始终置顶或贴在桌面背景上") {
-          Picker("小组件层级", selection: $quotaWidget.pinnedToDesktop) {
-            Text("置顶悬浮").tag(false)
-            Text("贴在桌面").tag(true)
-          }.labelsHidden()
-        }
-      } header: {
-        Text("小组件")
-      }
       Section {
         SettingsRow(title: "会话未在任何窗口打开时", detail: "点击的 tmux session 没有标签页在显示它") {
           Picker("会话未在任何窗口打开时", selection: $detachedAction) {
@@ -608,6 +598,303 @@ struct PhoneSettings: View {
     formatter.unitsStyle = .short
     let seen = device.lastSeen.map { "最近连接 " + formatter.localizedString(for: $0, relativeTo: Date()) } ?? "从未连接"
     return "配对于 \(device.pairedAt.formatted(date: .abbreviated, time: .shortened)) · \(seen)"
+  }
+}
+
+// MARK: - 宠物
+
+private enum PetPreviewMode: Hashable {
+  case auto
+  case fixed(DesktopPetState)
+}
+
+struct PetSettings: View {
+  let actions: SettingsActions
+  @Bindable var panel: PanelPreferences
+
+  @State private var previewMode: PetPreviewMode = .auto
+  @State private var assetStatus: [DesktopPetState: CustomPetAssetInfo] = [:]
+  @State private var customFrames: [DesktopPetState: [CatSpriteFrame]] = [:]
+  @State private var busy = false
+  @State private var isVisibleInWindow = false
+  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+  private var previewState: DesktopPetState {
+    switch previewMode {
+    case .auto: panel.summary.state
+    case .fixed(let state): state
+    }
+  }
+
+  var body: some View {
+    Form {
+      Section {
+        VStack(spacing: 12) {
+          Picker("预览状态", selection: $previewMode) {
+            Text("自动跟随任务").tag(PetPreviewMode.auto)
+            Text("预览：运行中").tag(PetPreviewMode.fixed(.running))
+            Text("预览：休息中").tag(PetPreviewMode.fixed(.resting))
+            Text("预览：等待交互").tag(PetPreviewMode.fixed(.waitingInteraction))
+          }
+          .pickerStyle(.segmented)
+          .labelsHidden()
+
+          HStack(spacing: 16) {
+            ZStack {
+              RoundedRectangle(cornerRadius: Theme.radiusMedium, style: .continuous)
+                .fill(reduceTransparency ? Theme.canvasRaised : Theme.fill)
+                .overlay(
+                  RoundedRectangle(cornerRadius: Theme.radiusMedium, style: .continuous)
+                    .strokeBorder(Theme.border, lineWidth: 1))
+              previewArt
+            }
+            .frame(width: 112, height: 112)
+
+            VStack(alignment: .leading, spacing: 6) {
+              HStack(spacing: 6) {
+                GlowDot(color: previewState.accentColor, size: 8)
+                Text(previewState.displayName)
+                  .font(.headline.weight(.semibold))
+              }
+              Text(previewSubtitle)
+                .font(.caption)
+                .foregroundStyle(Theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+              if let info = assetStatus[previewState] {
+                Tag(text: "\(info.sourceName) · \(info.frameCount) 帧", color: Theme.blue)
+              } else {
+                Tag(text: "默认猫咪", color: Theme.idle)
+              }
+            }
+            Spacer(minLength: 0)
+          }
+        }
+        .padding(.vertical, 4)
+      } header: {
+        Text("实时预览")
+      }
+
+      Section {
+        SettingsRow(title: "显示桌面小组件", detail: "在桌面角落显示宠物与状态底座，点击可展开主面板") {
+          Toggle("显示桌面小组件", isOn: $panel.visible).labelsHidden()
+        }
+        SettingsRow(title: "收起时显示状态底座", detail: "关闭后仅显示宠物，鼠标悬停时再显示状态与额度底座") {
+          Toggle("收起时显示状态底座", isOn: $panel.showCollapsedDock).labelsHidden()
+        }
+        SettingsRow(title: "窗口层级", detail: "选择始终置顶或贴在桌面背景上（展开主面板时自动置顶）") {
+          Picker("窗口层级", selection: $panel.pinnedToDesktop) {
+            Text("置顶悬浮").tag(false)
+            Text("贴在桌面").tag(true)
+          }.labelsHidden()
+        }
+        SettingsRow(title: "宠物尺寸", detail: "调整收起状态下桌面宠物的显示大小") {
+          Picker("宠物尺寸", selection: $panel.sizePreset) {
+            ForEach(PetSizePreset.allCases) { preset in
+              Text(preset.displayName).tag(preset)
+            }
+          }
+          .pickerStyle(.segmented)
+          .labelsHidden()
+        }
+      } header: {
+        Text("基础设置")
+      }
+
+      Section {
+        ForEach(DesktopPetState.allCases, id: \.self) { state in
+          let info = assetStatus[state]
+          SettingsRow(
+            title: state.displayName,
+            detail: info.map { "\($0.sourceName)（\($0.frameCount) 帧）" } ?? "默认猫咪",
+            icon: (info == nil ? "cat.fill" : "photo.stack", state.accentColor)
+          ) {
+            HStack(spacing: 8) {
+              Button("选择图片/GIF…") {
+                chooseAsset(for: state)
+              }
+              .buttonStyle(.glassPillCompact)
+              .disabled(busy)
+
+              Button("恢复默认") {
+                resetAsset(state)
+              }
+              .buttonStyle(.glassPillCompact)
+              .disabled(busy || info == nil)
+            }
+          }
+        }
+
+        SettingsRow(title: "批量管理", detail: "从文件夹按状态名批量导入，或全部恢复为默认猫咪") {
+          HStack(spacing: 8) {
+            Button("导入宠物包文件夹…") {
+              choosePackFolder()
+            }
+            .buttonStyle(.glassPillCompact)
+            .disabled(busy)
+
+            Button("全部恢复默认") {
+              resetAsset(nil)
+            }
+            .buttonStyle(.destructivePill)
+            .disabled(busy || assetStatus.isEmpty)
+          }
+        }
+      } header: {
+        Text("自定义外观")
+      }
+
+      Section {
+        replacementRequirements
+      } header: {
+        Text("替换图片要求")
+      }
+    }
+    .settingsPage()
+    .onAppear { isVisibleInWindow = true }
+    .onDisappear { isVisibleInWindow = false }
+    .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
+      if (note.object as? NSWindow)?.title == "\(AppInfo.name) 设置" { isVisibleInWindow = false }
+    }
+    .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+      if (note.object as? NSWindow)?.title == "\(AppInfo.name) 设置" { isVisibleInWindow = true }
+    }
+    .task(id: panel.customRevision) {
+      await reloadAssets()
+    }
+  }
+
+  @ViewBuilder
+  private var previewArt: some View {
+    let paused = !isVisibleInWindow
+    let allowRestingLoop = previewMode == .fixed(.resting)
+    if let frames = customFrames[previewState], !frames.isEmpty {
+      CustomPetSpriteView(
+        frames: frames,
+        pose: previewState.catPose,
+        size: 88,
+        paused: paused,
+        allowRestingLoop: allowRestingLoop
+      )
+    } else {
+      CatPetCanvasView(
+        pose: previewState.catPose,
+        size: 88,
+        paused: paused,
+        allowRestingLoop: allowRestingLoop
+      )
+    }
+  }
+
+  private var previewSubtitle: String {
+    switch previewState {
+    case .running: "有会话正在执行任务时展示，双击可跳转到运行中会话。"
+    case .resting: "所有会话均处于空闲或已结束状态时展示。"
+    case .waitingInteraction: "有会话需要授权或等待输入时优先展示，双击立即跳转。"
+    }
+  }
+
+  private var replacementRequirements: some View {
+    let rows: [(String, LocalizedStringKey)] = [
+      (
+        "支持格式",
+        "单文件支持 `GIF`、`APNG`、`WebP`（含动图）、`PNG`、`JPEG`、`HEIC`；也支持选择包含序列帧图片的文件夹（`png`/`jpg`/`webp`/`gif`，按文件名如 `01.png`、`02.png` 自然排序播放）。"
+      ),
+      (
+        "推荐尺寸与背景",
+        "桌面窗口完全透明无边框，建议使用 **透明背景（Alpha 通道）**、`1:1` 正方形画布，推荐 **`192×192`～`256×256 px`**（非正方形会等比缩放居中，不拉伸变形）。"
+      ),
+      (
+        "大小与帧数限制",
+        "单个文件不超过 **`20 MB`**，动图或序列帧最多 **`120 帧`**（动图帧间隔最短 `0.04s`；序列帧默认 `0.12s/帧`；单张静图会自动附带轻微呼吸/跳动与状态角标）。"
+      ),
+      (
+        "宠物包批量命名",
+        "“导入宠物包文件夹…”按文件或子文件夹名前缀（不区分大小写）自动匹配：\n• 运行中：`running`、`working`、`work`（如 `running.gif` 或 `running/`）\n• 休息中：`resting`、`idle`、`sleep`（如 `resting.gif` 或 `idle.png`）\n• 等待交互：`waiting`、`interaction`、`attention`（如 `waiting.gif`）"
+      ),
+      (
+        "存储位置",
+        "导入后素材会拷贝至 `~/.session-monitor/pet/` 独立保存，移动或删除原文件不影响显示。"
+      ),
+    ]
+    return Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 14, verticalSpacing: 8) {
+      ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
+        if index > 0 {
+          Divider().gridCellUnsizedAxes(.horizontal)
+        }
+        GridRow {
+          Text(row.0)
+            .font(.callout.weight(.medium))
+            .foregroundStyle(Theme.textSecondary)
+            .frame(width: 96, alignment: .leading)
+          Text(row.1)
+            .font(.caption)
+            .foregroundStyle(Theme.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+      }
+    }
+    .padding(.vertical, 4)
+  }
+
+  private func reloadAssets() async {
+    let status = await Task.detached(priority: .utility) {
+      PetAssetStore.status()
+    }.value
+    let frames = await loadAllCustomPetFrames()
+    assetStatus = status
+    customFrames = frames
+  }
+
+  private func chooseAsset(for state: DesktopPetState) {
+    let panel = NSOpenPanel()
+    panel.title = "为「\(state.displayName)」选择图片、GIF 或帧文件夹"
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = true
+    panel.allowsMultipleSelection = false
+    panel.allowedContentTypes = [.gif, .png, .jpeg, .webP, .heic, .folder]
+      + [UTType(filenameExtension: "apng")].compactMap { $0 }
+    guard panel.runModal() == .OK, let url = panel.url else { return }
+    performAssetWork(errorContext: "导入「\(state.displayName)」外观失败") {
+      try PetAssetStore.install(from: url, for: state)
+    }
+  }
+
+  private func choosePackFolder() {
+    let panel = NSOpenPanel()
+    panel.title = "选择宠物包文件夹"
+    panel.canChooseFiles = false
+    panel.canChooseDirectories = true
+    panel.allowsMultipleSelection = false
+    guard panel.runModal() == .OK, let url = panel.url else { return }
+    performAssetWork(errorContext: "导入宠物包失败") {
+      try PetAssetStore.installPack(from: url)
+    }
+  }
+
+  private func resetAsset(_ state: DesktopPetState?) {
+    let context = state.map { "恢复「\($0.displayName)」默认外观失败" } ?? "恢复全部默认外观失败"
+    performAssetWork(errorContext: context) {
+      try PetAssetStore.reset(state)
+    }
+  }
+
+  private func performAssetWork(
+    errorContext: String,
+    operation: @escaping @Sendable () throws -> Void
+  ) {
+    busy = true
+    Task {
+      defer { busy = false }
+      do {
+        try await Task.detached(priority: .userInitiated) {
+          try operation()
+        }.value
+        panel.customRevision += 1
+      } catch {
+        actions.report(error, errorContext)
+      }
+    }
   }
 }
 

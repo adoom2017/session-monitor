@@ -110,15 +110,28 @@ public struct AgyQuotaBucket: Codable, Equatable, Sendable, Identifiable {
     return hours > 0 ? "\(days)d\(hours)h" : "\(days)d"
   }
 
+  private static let clockFormatterLock = NSLock()
+  nonisolated(unsafe) private static var clockFormatters: [String: DateFormatter] = [:]
+
   private static func clockString(
     _ date: Date, format: String, calendar: Calendar, timeZone: TimeZone
   ) -> String {
-    let formatter = DateFormatter()
-    formatter.locale = Locale(identifier: "en_US_POSIX")
-    formatter.calendar = calendar
-    formatter.timeZone = timeZone
-    formatter.dateFormat = format
-    return formatter.string(from: date)
+    let key = "\(format)|\(calendar.identifier)|\(timeZone.identifier)"
+    return clockFormatterLock.withLock {
+      let formatter: DateFormatter
+      if let cached = clockFormatters[key] {
+        formatter = cached
+      } else {
+        let created = DateFormatter()
+        created.locale = Locale(identifier: "en_US_POSIX")
+        created.calendar = calendar
+        created.timeZone = timeZone
+        created.dateFormat = format
+        clockFormatters[key] = created
+        formatter = created
+      }
+      return formatter.string(from: date)
+    }
   }
 }
 
@@ -240,13 +253,22 @@ public enum AgyQuota {
     return try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
   }
 
+  private static let isoLock = NSLock()
+  nonisolated(unsafe) private static let isoFractional: ISO8601DateFormatter = {
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return formatter
+  }()
+  nonisolated(unsafe) private static let isoStandard: ISO8601DateFormatter = {
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime]
+    return formatter
+  }()
+
   private static func parseISO8601(_ text: String) -> Date? {
-    let fractional = ISO8601DateFormatter()
-    fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    if let date = fractional.date(from: text) { return date }
-    let standard = ISO8601DateFormatter()
-    standard.formatOptions = [.withInternetDateTime]
-    return standard.date(from: text)
+    isoLock.withLock {
+      isoFractional.date(from: text) ?? isoStandard.date(from: text)
+    }
   }
 }
 

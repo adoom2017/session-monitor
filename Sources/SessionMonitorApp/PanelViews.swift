@@ -2,12 +2,128 @@ import AppKit
 import SMCore
 import SwiftUI
 
+/// Preset dimensions for the collapsed desktop pet.
+enum PetSizePreset: String, CaseIterable, Identifiable, Sendable {
+  case small
+  case medium
+  case large
+
+  var id: String { rawValue }
+
+  var dimension: CGFloat {
+    switch self {
+    case .small: 72
+    case .medium: 96
+    case .large: 128
+    }
+  }
+
+  var displayName: String {
+    switch self {
+    case .small: "小"
+    case .medium: "中"
+    case .large: "大"
+    }
+  }
+}
+
+/// Loads all custom per-state sprite frames off the main actor.
+func loadAllCustomPetFrames() async -> [DesktopPetState: [CatSpriteFrame]] {
+  let home =
+    ProcessInfo.processInfo.environment["SM_HOME"].map {
+      URL(fileURLWithPath: $0, isDirectory: true)
+    } ?? FileManager.default.homeDirectoryForCurrentUser
+  return await Task.detached(priority: .utility) {
+    var loaded: [DesktopPetState: [CatSpriteFrame]] = [:]
+    for state in DesktopPetState.allCases {
+      if let frames = try? PetAssetStore.loadFrames(for: state, home: home), !frames.isEmpty {
+        loaded[state] = frames.map { CatSpriteFrame(image: $0.image, duration: $0.duration) }
+      }
+    }
+    return loaded
+  }.value
+}
+
+extension DesktopPetState {
+  var catPose: CatPetPose {
+    switch self {
+    case .running: .running
+    case .resting: .resting
+    case .waitingInteraction: .waitingInteraction
+    }
+  }
+
+  var accentColor: Color {
+    switch self {
+    case .running: Theme.green
+    case .resting: Theme.idle
+    case .waitingInteraction: Theme.orange
+    }
+  }
+}
+
 @MainActor @Observable final class PanelPreferences {
-  var expanded: Bool { didSet { UserDefaults.standard.set(expanded, forKey: "panelExpanded") } }
+  private let persistDefaults = ProcessInfo.processInfo.environment["SM_SNAPSHOT_DIR"] == nil
+
+  var visible: Bool {
+    didSet { if persistDefaults { UserDefaults.standard.set(visible, forKey: "desktopPet.visible") } }
+  }
+  var expanded: Bool {
+    didSet { if persistDefaults { UserDefaults.standard.set(expanded, forKey: "panelExpanded") } }
+  }
+  var showCollapsedDock: Bool {
+    didSet {
+      if persistDefaults {
+        UserDefaults.standard.set(showCollapsedDock, forKey: "panel.showCollapsedDock")
+      }
+    }
+  }
+  var pinnedToDesktop: Bool {
+    didSet {
+      if persistDefaults {
+        UserDefaults.standard.set(pinnedToDesktop, forKey: "desktopPet.pinnedToDesktop")
+      }
+    }
+  }
+  var sizePreset: PetSizePreset {
+    didSet {
+      if persistDefaults {
+        UserDefaults.standard.set(sizePreset.rawValue, forKey: "desktopPet.size")
+      }
+    }
+  }
+  var quotaExpanded: Bool {
+    didSet {
+      if persistDefaults {
+        UserDefaults.standard.set(quotaExpanded, forKey: "panel.quotaExpanded")
+      }
+    }
+  }
+  var customRevision: Int = 0
+  var summary = DesktopPetSummary(
+    state: .resting, waitingCount: 0, runningCount: 0, activeCount: 0, targetSessionID: nil)
+  var anchorEdge: SMCore.HorizontalEdge = .trailing
+  var maxExpandedHeight: CGFloat = 760
+  var panelOnScreen: Bool = true
   /// Tip of the row under the mouse, shown in the panel's tip bar (tooltips never appear in this
   /// non-activating panel, so hover tips are drawn by the panel itself).
   var hoverTip: (owner: String, text: String, symbol: String)?
-  init() { expanded = UserDefaults.standard.object(forKey: "panelExpanded") as? Bool ?? true }
+
+  init() {
+    visible = UserDefaults.standard.object(forKey: "desktopPet.visible") as? Bool ?? true
+    expanded = UserDefaults.standard.object(forKey: "panelExpanded") as? Bool ?? false
+    showCollapsedDock =
+      UserDefaults.standard.object(forKey: "panel.showCollapsedDock") as? Bool ?? true
+    pinnedToDesktop = UserDefaults.standard.bool(forKey: "desktopPet.pinnedToDesktop")
+    if let raw = UserDefaults.standard.string(forKey: "desktopPet.size"),
+      let preset = PetSizePreset(rawValue: raw)
+    {
+      sizePreset = preset
+    } else {
+      sizePreset = .medium
+    }
+    quotaExpanded = UserDefaults.standard.bool(forKey: "panel.quotaExpanded")
+  }
 
   func hover(_ owner: String, tip: String?, symbol: String = "lightbulb.fill") {
     if let tip {
@@ -166,10 +282,11 @@ extension Session {
 struct StateDot: View {
   let session: Session
   var size: CGFloat = 20
+  var panelOnScreen: Bool = true
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var pulse = false
   private var animated: Bool {
-    !reduceMotion && [.working, .needsPermission].contains(session.state)
+    !reduceMotion && panelOnScreen && [.working, .needsPermission].contains(session.state)
   }
   var body: some View {
     Image(systemName: session.stateSymbol)
@@ -223,7 +340,7 @@ struct SessionRow: View {
       jump(session)
     } label: {
       HStack(alignment: .top, spacing: 10) {
-        StateDot(session: session).padding(.top, 2)
+        StateDot(session: session, panelOnScreen: preferences.panelOnScreen).padding(.top, 2)
         VStack(alignment: .leading, spacing: 4) {
           HStack {
             Text(session.displayName).font(.system(.body, design: .default, weight: .semibold))
@@ -319,20 +436,32 @@ extension SessionStore {
 
 struct PanelContent: View {
   let store: SessionStore
+  let agyQuota: AgyQuotaState
   @Bindable var preferences: PanelPreferences
-  let resize: () -> Void
   let jump: (Session) -> Void
+  let jumpByID: (String) -> Void
   let copy: (String) -> Void
   let showLog: () -> Void
   let openSettings: () -> Void
+  let openPetSettings: () -> Void
+  let refreshQuota: () -> Void
   /// Expands unless the press ended a drag of the panel.
   let expand: () -> Void
+  let onExpandedSizeChange: (CGSize) -> Void
+  let onCollapsedSizeChange: (CGSize) -> Void
+  @State private var customFrames: [DesktopPetState: [CatSpriteFrame]] = [:]
+  @State private var hoveringCollapsed = false
+  @State private var headerHeight: CGFloat = 56
+  @State private var footerHeight: CGFloat = 44
   @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-  /// Geometry of the collapsed capsule's chevron, shared with PanelController's click handling.
-  static let chevronSize: CGFloat = 26
-  static let chevronTrailing: CGFloat = 6
 
-  private var counts: [(String, Int, Color)] { store.capsuleCounts }
+  static let cardWidth: CGFloat = 360
+  static let perchedPetSize: CGFloat = 64
+  static let perchTopInset: CGFloat = 56
+
+  private var activeCounts: [(String, Int, Color)] {
+    Array(store.capsuleCounts.prefix(3)).filter { $0.1 > 0 }
+  }
 
   /// Only when the hooks are really missing; quiet sessions after a restart are expected.
   private var fileOnlyCount: Int {
@@ -341,10 +470,58 @@ struct PanelContent: View {
   }
 
   var body: some View {
-    VStack(spacing: 0) {
+    Group {
       if preferences.expanded {
-        HStack {
+        expandedView
+      } else {
+        collapsedView
+      }
+    }
+    .task(id: preferences.customRevision) {
+      customFrames = await loadAllCustomPetFrames()
+    }
+  }
+
+  private var sessionListHeight: CGFloat {
+    let desired = min(CGFloat(store.sessions.count), 8) * SessionRow.height
+    let reserved = Self.perchTopInset + headerHeight + footerHeight + 8
+    let available = max(2 * SessionRow.height, preferences.maxExpandedHeight - reserved)
+    return min(desired, available)
+  }
+
+  private var expandedView: some View {
+    let perchAlignment: Alignment = preferences.anchorEdge == .leading ? .topLeading : .topTrailing
+    let perchPaddingEdge: Edge.Set = preferences.anchorEdge == .leading ? .leading : .trailing
+
+    return ZStack(alignment: perchAlignment) {
+      expandedCard
+        .padding(.top, Self.perchTopInset)
+
+      Button {
+        preferences.expanded = false
+      } label: {
+        petBody(size: Self.perchedPetSize)
+          .frame(width: Self.perchedPetSize, height: Self.perchedPetSize)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel("收起会话面板")
+      .padding(.top, 6)
+      .padding(perchPaddingEdge, 18)
+      .zIndex(1)
+      .contextMenu { petContextMenu }
+    }
+    .frame(width: Self.cardWidth)
+    .fixedSize(horizontal: false, vertical: true)
+    .onGeometryChange(for: CGSize.self) { $0.size } action: { onExpandedSizeChange($0) }
+  }
+
+  private var expandedCard: some View {
+    VStack(spacing: 0) {
+      VStack(spacing: 0) {
+        HStack(spacing: 8) {
           Text("Sessions").font(.headline)
+          Tag(text: preferences.summary.state.displayName, color: preferences.summary.state.accentColor)
           Spacer()
           Button("全部已读") { store.markAllRead() }.buttonStyle(.glassPillCompact)
           Button {
@@ -353,6 +530,7 @@ struct PanelContent: View {
             Image(systemName: "chevron.up").accessibilityLabel("收起")
           }.buttonStyle(GlassCircleButtonStyle(size: 22))
         }.padding(.horizontal, 14).padding(.vertical, 12)
+
         if fileOnlyCount > 0 {
           Button(action: openSettings) {
             Label("Claude hook 未安装：\(fileOnlyCount) 个会话仅显示忙/闲 · 点此安装", systemImage: "info.circle")
@@ -364,7 +542,14 @@ struct PanelContent: View {
           .buttonStyle(.plain)
           .padding(.horizontal, 14).padding(.bottom, 8)
         }
+
         Rectangle().fill(Theme.separator).frame(height: 1).padding(.horizontal, 12)
+      }
+      .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
+        if $0 > 0 { headerHeight = ceil($0) }
+      }
+
+      Group {
         if store.sessions.isEmpty {
           VStack(spacing: 8) {
             Image(systemName: "rectangle.stack").font(.title2).foregroundStyle(Theme.textSecondary)
@@ -373,8 +558,8 @@ struct PanelContent: View {
               .font(.caption).foregroundStyle(Theme.textSecondary).multilineTextAlignment(.center)
           }.frame(maxWidth: .infinity).padding(24)
         } else {
-          TimelineView(.periodic(from: .now, by: 30)) { timeline in
-            ScrollView {
+          ScrollView {
+            TimelineView(.periodic(from: .now, by: 30)) { timeline in
               LazyVStack(spacing: 0) {
                 ForEach(store.sessions) { session in
                   SessionRow(
@@ -382,9 +567,26 @@ struct PanelContent: View {
                     preferences: preferences)
                 }
               }
-            }.frame(maxHeight: 8 * SessionRow.height).padding(.vertical, 4)
+            }
           }
+          .frame(height: sessionListHeight)
+          .padding(.vertical, 4)
         }
+      }
+      .overlay(alignment: .bottom) {
+        if let tip = preferences.hoverTip {
+          TipBar(text: tip.text, symbol: tip.symbol).transition(.opacity)
+        }
+      }
+
+      VStack(spacing: 0) {
+        Rectangle().fill(Theme.separator).frame(height: 1).padding(.horizontal, 12)
+        ExpandedPanelQuotaSection(
+          agyQuota: agyQuota,
+          isExpanded: $preferences.quotaExpanded,
+          onRefresh: refreshQuota
+        )
+
         if let error = store.lastError {
           Rectangle().fill(Theme.separator).frame(height: 1)
           VStack(alignment: .leading, spacing: 6) {
@@ -398,46 +600,132 @@ struct PanelContent: View {
             }.buttonStyle(.glassPillCompact)
           }.padding(12)
         }
-      } else {
-        // Not a button: dragging the capsule only moves the panel. Only the chevron expands it.
-        HStack(spacing: 12) {
-          if store.lastError != nil {
-            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.pink)
-          }
-          ForEach(counts.indices, id: \.self) { index in
-            if counts[index].1 > 0 {
-              HStack(spacing: 5) {
-                GlowDot(color: counts[index].2, size: 10)
-                Text("\(counts[index].1)").font(.body.weight(.semibold)).monospacedDigit()
-                  .lineLimit(1).fixedSize()
-              }.accessibilityLabel("\(counts[index].0) \(counts[index].1)")
-            }
-          }
-          if counts.allSatisfy({ $0.1 == 0 }) { Text("—").foregroundStyle(Theme.textSecondary) }
-          // Clicks are recognized by PanelController (chevronHit); the button is the visual and
-          // the accessibility action.
-          Button(action: expand) {
-            Image(systemName: "chevron.down")
-          }.buttonStyle(GlassCircleButtonStyle(size: Self.chevronSize))
-            .accessibilityLabel("展开会话列表")
-        }.padding(.leading, 16).padding(.trailing, Self.chevronTrailing).frame(height: 36)
-          .fixedSize()  // the capsule is exactly as wide as its content (PanelController measures it)
       }
-    }
-    .overlay(alignment: .bottom) {
-      if preferences.expanded, let tip = preferences.hoverTip {
-        TipBar(text: tip.text, symbol: tip.symbol).transition(.opacity)
+      .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
+        if $0 > 0 { footerHeight = ceil($0) }
       }
     }
     .animation(.easeOut(duration: 0.12), value: preferences.hoverTip?.text)
-    .frame(width: preferences.expanded ? 360 : nil)
-    .glassSurface(
-      cornerRadius: preferences.expanded ? Theme.radiusLarge : 18,
-      reduceTransparency: reduceTransparency)
-    .onChange(of: preferences.expanded) { resize() }
-    .onChange(of: store.sessions.count) { resize() }
-    .onChange(of: store.lastError) { resize() }
-    .onChange(of: store.capsuleCounts.map(\.1)) { resize() }
-    .onChange(of: fileOnlyCount > 0) { resize() }
+    .frame(width: Self.cardWidth)
+    .glassSurface(cornerRadius: Theme.radiusLarge, reduceTransparency: reduceTransparency)
+  }
+
+  private var collapsedView: some View {
+    let petSize = preferences.sizePreset.dimension
+    let dockVisible = preferences.showCollapsedDock || hoveringCollapsed
+
+    return VStack(spacing: 4) {
+      petBody(size: petSize)
+        .frame(width: petSize, height: petSize)
+
+      if dockVisible {
+        collapsedDock
+          .transition(.opacity)
+      }
+    }
+    .background(HoverReporter { hoveringCollapsed = $0 })
+    .animation(Theme.motion, value: dockVisible)
+    .padding(.top, 8)
+    .padding(.horizontal, 6)
+    .padding(.bottom, 4)
+    .fixedSize()
+    .onGeometryChange(for: CGSize.self) { $0.size } action: { onCollapsedSizeChange($0) }
+    .contentShape(Rectangle())
+    .contextMenu { petContextMenu }
+    .accessibilityElement(children: .combine)
+    .accessibilityLabel("桌面宠物：\(preferences.summary.state.displayName)，点击展开会话列表")
+    .accessibilityAddTraits(.isButton)
+    .accessibilityAction { expand() }
+  }
+
+  private var collapsedDock: some View {
+    HStack(spacing: 8) {
+      if store.lastError != nil {
+        Image(systemName: "exclamationmark.triangle.fill")
+          .font(.caption2)
+          .foregroundStyle(Theme.pink)
+      }
+      ForEach(activeCounts.indices, id: \.self) { index in
+        let item = activeCounts[index]
+        HStack(spacing: 4) {
+          GlowDot(color: item.2, size: 7)
+          Text("\(item.1)")
+            .font(.caption2.weight(.semibold).monospacedDigit())
+            .lineLimit(1)
+            .fixedSize()
+        }
+        .accessibilityLabel("\(item.0) \(item.1)")
+      }
+      if store.lastError != nil || !activeCounts.isEmpty {
+        Rectangle()
+          .fill(Theme.separator)
+          .frame(width: 1, height: 12)
+      }
+      CollapsedDockQuotaView(agyQuota: agyQuota)
+    }
+    .padding(.horizontal, 10)
+    .padding(.vertical, 5)
+    .glassSurface(cornerRadius: 14, reduceTransparency: reduceTransparency)
+    .fixedSize()
+  }
+
+  @ViewBuilder
+  private func petBody(size: CGFloat) -> some View {
+    let paused = !preferences.panelOnScreen
+    let allowRestingLoop = !preferences.expanded && hoveringCollapsed
+    if let frames = customFrames[preferences.summary.state], !frames.isEmpty {
+      CustomPetSpriteView(
+        frames: frames,
+        pose: preferences.summary.state.catPose,
+        size: size,
+        paused: paused,
+        allowRestingLoop: allowRestingLoop
+      )
+    } else {
+      CatPetCanvasView(
+        pose: preferences.summary.state.catPose,
+        size: size,
+        paused: paused,
+        allowRestingLoop: allowRestingLoop
+      )
+    }
+  }
+
+  @ViewBuilder
+  private var petContextMenu: some View {
+    let summary = preferences.summary
+    Text("状态：\(summary.state.displayName)（\(summary.activeCount) 个活跃会话）")
+    Button(preferences.expanded ? "收起面板" : "展开会话面板") {
+      preferences.expanded.toggle()
+    }
+    if let targetID = summary.targetSessionID {
+      Button(summary.state == .waitingInteraction ? "跳转到待处理会话" : "跳转到运行中会话") {
+        jumpByID(targetID)
+      }
+    }
+    Divider()
+    Menu("宠物尺寸") {
+      ForEach(PetSizePreset.allCases) { preset in
+        Button {
+          preferences.sizePreset = preset
+        } label: {
+          if preferences.sizePreset == preset {
+            Label(preset.displayName, systemImage: "checkmark")
+          } else {
+            Text(preset.displayName)
+          }
+        }
+      }
+    }
+    Toggle("收起时显示状态底座", isOn: $preferences.showCollapsedDock)
+    Button(preferences.pinnedToDesktop ? "置顶悬浮" : "贴在桌面") {
+      preferences.pinnedToDesktop.toggle()
+    }
+    Button("刷新 Antigravity 额度", action: refreshQuota)
+    Button("自定义宠物外观…", action: openPetSettings)
+    Divider()
+    Button("隐藏桌面小组件") {
+      preferences.visible = false
+    }
   }
 }

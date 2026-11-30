@@ -19,7 +19,7 @@ import SMProtocol
   private var enrichment: [String: Task<Void, Never>] = [:]
   private var enrichmentGeneration: [String: UUID] = [:]
   private var completionDeadline: [String: Task<Void, Never>] = [:]
-  private let tracker = UsageTracker()
+  private let tracker: UsageTracker
   let ledger: UsageLedger
   let usage = UsageStats()
   let agyQuota = AgyQuotaState()
@@ -27,6 +27,8 @@ import SMProtocol
   private var quotaProbeTask: Task<Void, Never>?
   private var usageTasks: [Task<Void, Never>] = []
   var isQuotaWidgetVisible: (() -> Bool)?
+  var isPanelExpanded: (() -> Bool)?
+  var isUsageActive: (() -> Bool)?
   var stateChanged: ((Session?, Session) -> Void)?
   var notifyDone: ((Session) -> Void)?
 
@@ -35,35 +37,51 @@ import SMProtocol
   init(store: SessionStore, directory: URL) {
     self.store = store
     self.directory = directory
-    sources = ["claude": ClaudeSource(), "codex": CodexSource(), "pi": PiSource(), "agy": AgySource()]
-    ledger = UsageLedger(directory: directory)
     let home = directory.deletingLastPathComponent()
+    sources = [
+      "claude": ClaudeSource(home: home),
+      "codex": CodexSource(),
+      "pi": PiSource(home: home),
+      "agy": AgySource(home: home),
+    ]
+    tracker = UsageTracker(home: home)
+    ledger = UsageLedger(directory: directory, home: home)
     agyQuota.snapshot = AgyQuota.load(home: home)
     agyQuotaMtime = AgyQuota.modificationDate(home: home)
   }
 
-  /// Session rows' usage every few seconds; the all-sessions ledger every minute (the first scan
+  func refreshSessionUsageNow() async {
+    let sessions = store.sessions
+    let values = await tracker.update(sessions)
+    for session in sessions {
+      store.applyUsage(values[session.id], id: session.id, sessionID: session.currentSessionId)
+    }
+    reloadAgyQuotaFromDisk()
+  }
+
+  /// Session rows' usage every few seconds; the all-sessions ledger periodically (the first scan
   /// of all history takes a while and runs in the background).
   private func startUsage() {
     usageTasks.append(
       Task { [weak self] in
         while !Task.isCancelled {
           guard let self else { return }
-          let sessions = store.sessions
-          let values = await tracker.update(sessions)
-          for session in sessions {
-            store.applyUsage(values[session.id], id: session.id, sessionID: session.currentSessionId)
-          }
-          reloadAgyQuotaFromDisk()
-          try? await Task.sleep(for: .seconds(3))
+          await refreshSessionUsageNow()
+          let fast = isPanelExpanded?() == true || isUsageActive?() == true
+          try? await Task.sleep(for: .seconds(fast ? 3 : 15))
         }
       })
     usage.rows = ledger.rows()
     usageTasks.append(
       Task { [weak self] in
+        try? await Task.sleep(for: .seconds(3))
         while !Task.isCancelled {
           guard let self else { return }
-          await refreshLedger()
+          let active = isUsageActive?() == true
+          let stale = Date().timeIntervalSince(usage.updatedAt ?? .distantPast) >= 600
+          if active || stale {
+            await refreshLedger()
+          }
           try? await Task.sleep(for: .seconds(60))
         }
       })
@@ -174,7 +192,12 @@ import SMProtocol
               await flushDiagnostics()
             } catch { await report(error, context: "会话对账失败") }
           }
-          do { try await Task.sleep(for: .seconds(2)) } catch is CancellationError { break } catch {
+          let hasActive = store.sessions.contains {
+            [.working, .needsPermission, .needsInput].contains($0.state)
+          }
+          do { try await Task.sleep(for: .seconds(hasActive ? 2 : 4)) } catch is CancellationError {
+            break
+          } catch {
             await report(error, context: "对账定时器失败")
             break
           }

@@ -80,6 +80,20 @@ import SMProtocol
     self.server = server
     status.running = true
     status.lastError = nil
+  }
+
+  private func syncTicker() {
+    if authenticated.isEmpty {
+      ticker?.cancel()
+      ticker = nil
+      published.removeAll()
+      return
+    }
+    guard ticker == nil else { return }
+    published = Dictionary(uniqueKeysWithValues: store.sessions.map {
+      let value = Self.dto($0)
+      return (value.id, value)
+    })
     ticker = Task { [weak self] in
       var tick = 0
       while !Task.isCancelled {
@@ -203,6 +217,7 @@ import SMProtocol
 
   private func updateConnected() {
     status.connectedDevices = clients.values.compactMap { $0.device?.name }.sorted()
+    syncTicker()
   }
 
   // MARK: Sessions

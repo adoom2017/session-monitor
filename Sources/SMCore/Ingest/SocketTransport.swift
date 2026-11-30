@@ -74,6 +74,8 @@ public final class SocketServer: @unchecked Sendable {
   private let state = NSLock()
   private var fd: Int32 = -1
   private var lockFD: Int32 = -1
+  private var wakeRead: Int32 = -1
+  private var wakeWrite: Int32 = -1
   private let queue = DispatchQueue(label: "session-monitor.socket", qos: .utility)
   public let directory: URL
   public var path: String { directory.appendingPathComponent("sm.sock").path }
@@ -128,18 +130,39 @@ public final class SocketServer: @unchecked Sendable {
     guard fcntl(listener, F_SETFL, O_NONBLOCK) == 0 else {
       throw MonitorError.system("nonblocking listener", errno)
     }
+    var pipeFDs: [Int32] = [-1, -1]
+    guard pipe(&pipeFDs) == 0 else {
+      throw MonitorError.system("pipe", errno)
+    }
+    let readEnd = pipeFDs[0]
+    let writeEnd = pipeFDs[1]
+    defer {
+      if !prepared {
+        close(readEnd)
+        close(writeEnd)
+      }
+    }
+    guard fcntl(readEnd, F_SETFL, O_NONBLOCK) == 0, fcntl(writeEnd, F_SETFL, O_NONBLOCK) == 0 else {
+      throw MonitorError.system("nonblocking wake pipe", errno)
+    }
     fd = listener
     lockFD = lock
+    wakeRead = readEnd
+    wakeWrite = writeEnd
     prepared = true
     queue.async { [self] in
       defer {
         state.lock()
         close(listener)
+        close(readEnd)
+        close(writeEnd)
         unlink(path)
         flock(lock, LOCK_UN)
         close(lock)
         fd = -1
         lockFD = -1
+        wakeRead = -1
+        wakeWrite = -1
         state.unlock()
       }
       while true {
@@ -147,14 +170,22 @@ public final class SocketServer: @unchecked Sendable {
         let stopping = fd == -2
         state.unlock()
         if stopping { break }
-        var descriptor = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
-        let ready = poll(&descriptor, 1, 100)
-        if ready == 0 { continue }
+        var descriptors = [
+          pollfd(fd: listener, events: Int16(POLLIN), revents: 0),
+          pollfd(fd: readEnd, events: Int16(POLLIN), revents: 0),
+        ]
+        let ready = poll(&descriptors, 2, -1)
         if ready < 0 {
           if errno == EINTR { continue }
           receive(.failure(.system("poll listener", errno)))
           break
         }
+        if (descriptors[1].revents & Int16(POLLIN)) != 0 {
+          var drain = [UInt8](repeating: 0, count: 64)
+          while Darwin.read(readEnd, &drain, drain.count) > 0 {}
+          continue
+        }
+        guard (descriptors[0].revents & Int16(POLLIN)) != 0 else { continue }
         let client = accept(listener, nil, nil)
         if client < 0 {
           if errno == EAGAIN || errno == EINTR { continue }
@@ -172,7 +203,13 @@ public final class SocketServer: @unchecked Sendable {
   public func stop() {
     state.lock()
     defer { state.unlock() }
-    if fd >= 0 { fd = -2 }
+    if fd >= 0 {
+      fd = -2
+      if wakeWrite >= 0 {
+        var byte: UInt8 = 1
+        _ = Darwin.write(wakeWrite, &byte, 1)
+      }
+    }
   }
 
   private static func read(_ fd: Int32) throws -> Data {

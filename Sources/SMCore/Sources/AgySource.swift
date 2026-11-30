@@ -258,7 +258,7 @@ public enum AgyDiscovery {
   ]
 
   public static func runningTUIs() throws -> [AgyProcess] {
-    try ProcessIdentity.listAll().compactMap { process in
+    try ProcessIdentity.listAll(executables: ["agy"], requireTTY: true).compactMap { process in
       guard process.executable == "agy", let tty = process.tty else { return nil }
       return classify(
         pid: process.pid, tty: tty, arguments: ProcessIdentity.arguments(pid: process.pid) ?? [],

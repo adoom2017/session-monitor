@@ -13,36 +13,74 @@ struct CatSpriteFrame: Sendable {
   let duration: TimeInterval
 }
 
+private struct RestingTaskKey: Equatable {
+  let pose: CatPetPose
+  let allowRestingLoop: Bool
+  let paused: Bool
+  let reduceMotion: Bool
+}
+
+private struct SpriteAnimationKey: Equatable {
+  let pose: CatPetPose
+  let count: Int
+  let animating: Bool
+}
+
 struct CatPetCanvasView: View {
   let pose: CatPetPose
   let size: CGFloat
+  var paused: Bool = false
+  var allowRestingLoop: Bool = false
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var restingSettled = false
+
+  private var isAnimating: Bool {
+    !paused && !reduceMotion && !(pose == .resting && !allowRestingLoop && restingSettled)
+  }
 
   var body: some View {
-    TimelineView(.animation(minimumInterval: pose == .resting ? 0.45 : 0.09)) { context in
-      let time = reduceMotion ? frozenTime(for: pose) : context.date.timeIntervalSinceReferenceDate
-      Canvas { ctx, canvasSize in
-        let side = min(canvasSize.width, canvasSize.height)
-        guard side > 0 else { return }
-        let scale = side / 100.0
-        ctx.translateBy(
-          x: (canvasSize.width - side) * 0.5,
-          y: (canvasSize.height - side) * 0.5
-        )
-        ctx.scaleBy(x: scale, y: scale)
-
-        switch pose {
-        case .running:
-          drawRunningCat(ctx: &ctx, time: time)
-        case .resting:
-          drawRestingCat(ctx: &ctx, time: time)
-        case .waitingInteraction:
-          drawWaitingCat(ctx: &ctx, time: time)
+    Group {
+      if isAnimating {
+        TimelineView(.animation(minimumInterval: pose == .resting ? 0.25 : 0.125)) { context in
+          canvas(at: context.date.timeIntervalSinceReferenceDate)
         }
+      } else {
+        canvas(at: frozenTime(for: pose))
       }
     }
     .frame(width: size, height: size)
+    .task(
+      id: RestingTaskKey(
+        pose: pose, allowRestingLoop: allowRestingLoop, paused: paused, reduceMotion: reduceMotion)
+    ) {
+      restingSettled = false
+      guard pose == .resting, !allowRestingLoop, !paused, !reduceMotion else { return }
+      try? await Task.sleep(for: .seconds(2.4))
+      if !Task.isCancelled { restingSettled = true }
+    }
+  }
+
+  private func canvas(at time: TimeInterval) -> some View {
+    Canvas { ctx, canvasSize in
+      let side = min(canvasSize.width, canvasSize.height)
+      guard side > 0 else { return }
+      let scale = side / 100.0
+      ctx.translateBy(
+        x: (canvasSize.width - side) * 0.5,
+        y: (canvasSize.height - side) * 0.5
+      )
+      ctx.scaleBy(x: scale, y: scale)
+
+      switch pose {
+      case .running:
+        drawRunningCat(ctx: &ctx, time: time)
+      case .resting:
+        drawRestingCat(ctx: &ctx, time: time)
+      case .waitingInteraction:
+        drawWaitingCat(ctx: &ctx, time: time)
+      }
+    }
   }
 
   private func frozenTime(for pose: CatPetPose) -> TimeInterval {
@@ -58,65 +96,86 @@ struct CustomPetSpriteView: View {
   let frames: [CatSpriteFrame]
   let pose: CatPetPose
   let size: CGFloat
+  var paused: Bool = false
+  var allowRestingLoop: Bool = false
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var restingSettled = false
+  @State private var frameIndex: Int = 0
 
-  private var minimumInterval: TimeInterval {
-    if frames.count <= 1 {
-      return pose == .resting ? 0.45 : 0.09
+  private var isAnimating: Bool {
+    !paused && !reduceMotion && !(pose == .resting && !allowRestingLoop && restingSettled)
+  }
+
+  private var staticFrameIndex: Int {
+    guard !frames.isEmpty else { return 0 }
+    if pose == .resting {
+      return frames.count >= 4 ? frames.count - 2 : frames.count - 1
     }
-    let shortest = frames.map(\.duration).filter { $0 > 0 }.min() ?? 0.09
-    return max(1.0 / 60.0, min(shortest, 0.25))
+    return 0
   }
 
   var body: some View {
-    if frames.isEmpty {
-      CatPetCanvasView(pose: pose, size: size)
-    } else if frames.count == 1, let single = frames.first {
-      TimelineView(.animation(minimumInterval: pose == .resting ? 0.45 : 0.09)) { context in
-        let time = reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate
-        let motion = singleFrameMotion(time: time)
-        ZStack(alignment: .topTrailing) {
-          Image(decorative: single.image, scale: 1.0)
-            .resizable()
-            .interpolation(.high)
-            .aspectRatio(contentMode: .fit)
-            .frame(width: size, height: size)
-            .scaleEffect(x: motion.scaleX, y: motion.scaleY, anchor: .bottom)
-            .offset(y: motion.offsetY)
-
-          stateIndicator(time: time)
-            .padding(max(2, size * 0.06))
+    Group {
+      if frames.isEmpty {
+        CatPetCanvasView(
+          pose: pose, size: size, paused: paused, allowRestingLoop: allowRestingLoop)
+      } else if frames.count == 1, let single = frames.first {
+        if isAnimating {
+          TimelineView(.animation(minimumInterval: pose == .resting ? 0.25 : 0.125)) { context in
+            singleFrameView(single: single, time: context.date.timeIntervalSinceReferenceDate)
+          }
+        } else {
+          singleFrameView(single: single, time: 0)
         }
-        .frame(width: size, height: size)
-      }
-    } else {
-      TimelineView(.animation(minimumInterval: minimumInterval)) { context in
-        let time = reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate
-        let frame = activeFrame(at: time)
-        Image(decorative: frame.image, scale: 1.0)
+      } else {
+        let index = isAnimating ? min(frameIndex, frames.count - 1) : staticFrameIndex
+        Image(decorative: frames[index].image, scale: 1.0)
           .resizable()
           .interpolation(.high)
           .aspectRatio(contentMode: .fit)
           .frame(width: size, height: size)
+          .task(id: SpriteAnimationKey(pose: pose, count: frames.count, animating: isAnimating)) {
+            guard isAnimating, frames.count > 1 else {
+              frameIndex = staticFrameIndex
+              return
+            }
+            if frameIndex >= frames.count { frameIndex = 0 }
+            while !Task.isCancelled {
+              let delay = max(frames[frameIndex].duration, 0.12)
+              try? await Task.sleep(for: .seconds(delay))
+              if Task.isCancelled { break }
+              frameIndex = (frameIndex + 1) % frames.count
+            }
+          }
       }
+    }
+    .task(
+      id: RestingTaskKey(
+        pose: pose, allowRestingLoop: allowRestingLoop, paused: paused, reduceMotion: reduceMotion)
+    ) {
+      restingSettled = false
+      guard pose == .resting, !allowRestingLoop, !paused, !reduceMotion else { return }
+      try? await Task.sleep(for: .seconds(2.4))
+      if !Task.isCancelled { restingSettled = true }
     }
   }
 
-  private func activeFrame(at time: TimeInterval) -> CatSpriteFrame {
-    let durations = frames.map { max($0.duration, 0.02) }
-    let total = durations.reduce(0, +)
-    guard total > 0 else { return frames[0] }
-    let elapsed = time.truncatingRemainder(dividingBy: total)
-    let normalized = elapsed < 0 ? elapsed + total : elapsed
-    var cursor: TimeInterval = 0
-    for (index, duration) in durations.enumerated() {
-      cursor += duration
-      if normalized < cursor {
-        return frames[index]
-      }
+  private func singleFrameView(single: CatSpriteFrame, time: TimeInterval) -> some View {
+    let motion = isAnimating ? singleFrameMotion(time: time) : (scaleX: 1, scaleY: 1, offsetY: 0)
+    return ZStack(alignment: .topTrailing) {
+      Image(decorative: single.image, scale: 1.0)
+        .resizable()
+        .interpolation(.high)
+        .aspectRatio(contentMode: .fit)
+        .frame(width: size, height: size)
+        .scaleEffect(x: motion.scaleX, y: motion.scaleY, anchor: .bottom)
+        .offset(y: motion.offsetY)
+
+      stateIndicator(time: time)
+        .padding(max(2, size * 0.06))
     }
-    return frames[frames.count - 1]
+    .frame(width: size, height: size)
   }
 
   private func singleFrameMotion(time: TimeInterval) -> (scaleX: CGFloat, scaleY: CGFloat, offsetY: CGFloat) {
@@ -139,7 +198,7 @@ struct CustomPetSpriteView: View {
     let badgeSize = max(12, size * 0.24)
     switch pose {
     case .running:
-      let pulse = reduceMotion ? 1.0 : (0.75 + 0.25 * sin(time * 6.0))
+      let pulse = !isAnimating ? 1.0 : (0.75 + 0.25 * sin(time * 6.0))
       Circle()
         .fill(Theme.green)
         .frame(width: badgeSize * 0.45, height: badgeSize * 0.45)
@@ -148,9 +207,9 @@ struct CustomPetSpriteView: View {
       Text("z")
         .font(.system(size: badgeSize * 0.72, weight: .bold, design: .rounded))
         .foregroundStyle(Theme.blue)
-        .opacity(reduceMotion ? 0.85 : (0.55 + 0.45 * sin(time * 1.8)))
+        .opacity(!isAnimating ? 0.85 : (0.55 + 0.45 * sin(time * 1.8)))
     case .waitingInteraction:
-      let scale = reduceMotion ? 1.0 : (0.92 + 0.12 * sin(time * 4.5))
+      let scale = !isAnimating ? 1.0 : (0.92 + 0.12 * sin(time * 4.5))
       Text("!")
         .font(.system(size: badgeSize * 0.68, weight: .heavy, design: .rounded))
         .foregroundStyle(Theme.orange)

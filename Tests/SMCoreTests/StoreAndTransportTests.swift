@@ -160,4 +160,46 @@ import Testing
       try await ProcessRunner.run("/bin/sleep", arguments: ["2"], timeout: 0.05)
     }
   }
+
+  @Test func processIdentityFilteredListExcludesNonMatching() throws {
+    let none = try ProcessIdentity.listAll(executables: ["__nonexistent_agent_binary__"], requireTTY: true)
+    #expect(none.isEmpty)
+    let all = try ProcessIdentity.listAll()
+    #expect(!all.isEmpty)
+  }
+
+  @MainActor @Test func sessionStoreNoOpReconcileDoesNotTriggerObservation() throws {
+    let store = SessionStore()
+    let now = Date()
+    let file = ClaudeSessionFile(
+      pid: 99991, sessionID: "s-noop", cwd: "/tmp/demo", status: "idle", name: "demo",
+      tmux: nil, entrypoint: nil, statusUpdatedAt: now.addingTimeInterval(-10), diagnostics: [])
+    store.reconcile(files: [file], liveness: [99991: true], now: now)
+
+    nonisolated(unsafe) var observedChange = false
+    withObservationTracking {
+      _ = store.sessions
+    } onChange: {
+      observedChange = true
+    }
+    store.reconcile(files: [file], liveness: [99991: true], now: now.addingTimeInterval(2))
+    store.markAllRead()
+    #expect(!observedChange)
+  }
+
+  @Test func socketServerStopsImmediatelyViaSelfPipe() async throws {
+    let dir = URL(fileURLWithPath: "/tmp/sm-stop-\(UUID().uuidString.prefix(8))")
+    let server = SocketServer(directory: dir)
+    try server.start { _ in }
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let started = ContinuousClock.now
+    server.stop()
+    for _ in 0..<40 {
+      if !FileManager.default.fileExists(atPath: server.path) { break }
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(!FileManager.default.fileExists(atPath: server.path))
+    #expect(ContinuousClock.now - started < .milliseconds(150))
+  }
 }

@@ -116,9 +116,17 @@ import Observation
     pendingDiagnostics.removeAll(keepingCapacity: true)
     return result
   }
+  private func updateSession(_ session: Session, forKey id: String) {
+    if byID[id] != session { byID[id] = session }
+  }
+
   public func clearError() { lastError = nil }
-  public func markRead(_ id: String) { byID[id]?.unread = false }
-  public func markAllRead() { for id in byID.keys { byID[id]?.unread = false } }
+  public func markRead(_ id: String) {
+    if byID[id]?.unread == true { byID[id]?.unread = false }
+  }
+  public func markAllRead() {
+    for id in byID.keys where byID[id]?.unread == true { byID[id]?.unread = false }
+  }
   public func remove(_ id: String) { byID.removeValue(forKey: id) }
   public func jumpFailed(_ id: String) {
     failedJump = id
@@ -134,7 +142,7 @@ import Observation
     s.lastAssistantSnippet = enrichment.snippet ?? s.lastAssistantSnippet
     s.model = enrichment.model ?? s.model
     s.gitBranch = enrichment.gitBranch ?? s.gitBranch
-    byID[id] = s
+    updateSession(s, forKey: id)
   }
 
   /// Usage read for thread `sessionID`; dropped when the row has moved on to another thread.
@@ -234,7 +242,7 @@ import Observation
         s.stateSince = now
       }
     }
-    byID[id] = s
+    updateSession(s, forKey: id)
   }
 
 
@@ -275,7 +283,7 @@ import Observation
       s.currentSessionId = session.sessionID
       s.transcriptPath = session.path
     }
-    byID[id] = s
+    updateSession(s, forKey: id)
   }
 
   public func upsertScannedAgy(pid: Int32, cwd: String?, terminal: TerminalInfo, now: Date) {
@@ -308,14 +316,14 @@ import Observation
       s.cwd = cwd
       s.projectName = Session.projectName(cwd: cwd)
     }
-    byID[id] = s
+    updateSession(s, forKey: id)
   }
 
   func adoptScannedAgyConversation(pid: Int32, conversationID: String) {
     let id = Session.key(kind: .agy, pid: pid, sessionId: conversationID)
     guard var row = byID[id], row.currentSessionId.hasPrefix(Self.pendingSessionPrefix) else { return }
     row.currentSessionId = conversationID
-    byID[id] = row
+    updateSession(row, forKey: id)
   }
 
   /// A tool permission prompt appeared without a hook (Agy has no PermissionRequest hook).
@@ -408,7 +416,7 @@ import Observation
           recordDiagnostic("会话 \(file.pid) 的 hook 状态已过期；根据较新的会话文件修正为工作中。")
         }
       }
-      byID[id] = s
+      updateSession(s, forKey: id)
     }
     for (id, var s) in byID {
       if let pid = s.pid, liveness[pid] == false, s.state != .ended {
@@ -417,7 +425,7 @@ import Observation
         s.endedAt = now
         s.currentTool = nil
         s.attentionMessage = nil
-        byID[id] = s
+        updateSession(s, forKey: id)
       }
       if let ended = s.endedAt, now.timeIntervalSince(ended) >= 30 {
         byID.removeValue(forKey: id)

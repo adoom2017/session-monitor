@@ -10,21 +10,33 @@ public struct ProcessIdentity: Sendable {
 
   public var startTime: Date?
 
-  init(_ process: kinfo_proc) {
+  private static let ttyCacheLock = NSLock()
+  nonisolated(unsafe) private static var ttyCache: [dev_t: String] = [:]
+
+  init(_ process: kinfo_proc, executableName: String? = nil) {
     pid = process.kp_proc.p_pid
     parent = process.kp_eproc.e_ppid
-    executable = withUnsafeBytes(of: process.kp_proc.p_comm) { bytes in
+    executable = executableName ?? withUnsafeBytes(of: process.kp_proc.p_comm) { bytes in
       String(decoding: bytes.prefix(while: { $0 != 0 }), as: UTF8.self)
     }
-    let device = process.kp_eproc.e_tdev
-    if device != dev_t(bitPattern: UInt32.max), let value = devname(device, S_IFCHR) {
-      tty = "/dev/" + String(cString: value)
-    } else {
-      tty = nil
-    }
+    tty = Self.resolveTTY(process.kp_eproc.e_tdev)
     let start = process.kp_proc.p_un.__p_starttime
     startTime = Date(
       timeIntervalSince1970: TimeInterval(start.tv_sec) + TimeInterval(start.tv_usec) / 1_000_000)
+  }
+
+  private static func resolveTTY(_ device: dev_t) -> String? {
+    guard device != dev_t(bitPattern: UInt32.max) else { return nil }
+    if let cached = ttyCacheLock.withLock({ ttyCache[device] }) {
+      var st = stat()
+      if stat(cached, &st) == 0, (st.st_mode & S_IFMT) == S_IFCHR, st.st_rdev == device {
+        return cached
+      }
+    }
+    guard let value = devname(device, S_IFCHR) else { return nil }
+    let path = "/dev/" + String(cString: value)
+    ttyCacheLock.withLock { ttyCache[device] = path }
+    return path
   }
 
   public static func read(_ pid: Int32) throws -> ProcessIdentity {
@@ -38,8 +50,10 @@ public struct ProcessIdentity: Sendable {
     return ProcessIdentity(process)
   }
 
-  /// All processes of the current user.
-  public static func listAll() throws -> [ProcessIdentity] {
+  /// All processes of the current user (optionally filtered before resolving TTY paths).
+  public static func listAll(
+    executables: Set<String>? = nil, requireTTY: Bool = false
+  ) throws -> [ProcessIdentity] {
     var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_UID, Int32(bitPattern: getuid())]
     var size = 0
     guard sysctl(&mib, u_int(mib.count), nil, &size, nil, 0) == 0 else {
@@ -51,8 +65,17 @@ public struct ProcessIdentity: Sendable {
     guard sysctl(&mib, u_int(mib.count), &processes, &size, nil, 0) == 0 else {
       throw MonitorError.system("sysctl process list", errno)
     }
-    return processes.prefix(size / MemoryLayout<kinfo_proc>.stride)
-      .filter { $0.kp_proc.p_pid > 0 }.map(ProcessIdentity.init)
+    let noTTY = dev_t(bitPattern: UInt32.max)
+    var result: [ProcessIdentity] = []
+    for process in processes.prefix(size / MemoryLayout<kinfo_proc>.stride) where process.kp_proc.p_pid > 0 {
+      if requireTTY, process.kp_eproc.e_tdev == noTTY { continue }
+      let comm = withUnsafeBytes(of: process.kp_proc.p_comm) { bytes in
+        String(decoding: bytes.prefix(while: { $0 != 0 }), as: UTF8.self)
+      }
+      if let executables, !executables.contains(comm) { continue }
+      result.append(ProcessIdentity(process, executableName: comm))
+    }
+    return result
   }
 
   /// argv of a same-user process (KERN_PROCARGS2); nil if it exited or is not readable.

@@ -5,13 +5,20 @@ import SMCore
 import ServiceManagement
 import SwiftUI
 
-@MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+  private struct StatusButtonState: Equatable {
+    let symbol: String
+    let attention: Int
+    let hasError: Bool
+  }
+
   let store = SessionStore()
   private var runtime: AppRuntime!
   private var remote: RemoteAccess!
   private var panel: PanelController!
-  private var quotaWidget: AgyQuotaWidgetController!
   private var status: NSStatusItem!
+  private let statusMenu = NSMenu()
+  private var lastStatusState: StatusButtonState?
   private var notifications: NotificationManager!
   private var settingsWindow: NSWindow?
   private var usageWindow: NSWindow?
@@ -20,7 +27,10 @@ import SwiftUI
   private var menuSessions: [String: Session] = [:]
 
   func applicationDidFinishLaunching(_ notification: Notification) {
-    let home = FileManager.default.homeDirectoryForCurrentUser
+    let home =
+      ProcessInfo.processInfo.environment["SM_HOME"].map {
+        URL(fileURLWithPath: $0, isDirectory: true)
+      } ?? FileManager.default.homeDirectoryForCurrentUser
     runtime = AppRuntime(store: store, directory: home.appendingPathComponent(".session-monitor"))
     remote = RemoteAccess(store: store, directory: runtime.directory) { [weak self] text in
       Task { await self?.runtime.writeLog(text) }
@@ -28,14 +38,29 @@ import SwiftUI
     let usage = runtime.usage
     remote.usageRows = { usage.rows }
     panel = PanelController(
-      store: store, jump: { [weak self] in self?.jump($0) },
-      copy: { [weak self] in self?.copy($0) }, showLog: { [weak self] in self?.showLog() },
-      openSettings: { [weak self] in self?.showSettings() })
-    quotaWidget = AgyQuotaWidgetController(state: runtime.agyQuota) { [weak self] in
-      Task { await self?.runtime.refreshAgyQuota(userInitiated: true) }
+      store: store,
+      agyQuota: runtime.agyQuota,
+      jump: { [weak self] in self?.jump($0) },
+      jumpByID: { [weak self] id in
+        if let session = self?.store.byID[id] { self?.jump(session) }
+      },
+      copy: { [weak self] in self?.copy($0) },
+      showLog: { [weak self] in self?.showLog() },
+      openSettings: { [weak self] in self?.showSettings() },
+      openPetSettings: { [weak self] in self?.showPetSettings() },
+      refreshQuota: { [weak self] in
+        Task { await self?.runtime.refreshAgyQuota(userInitiated: true) }
+      })
+    runtime.isQuotaWidgetVisible = { [weak self] in self?.panel.preferences.visible ?? false }
+    runtime.isPanelExpanded = { [weak self] in self?.panel.preferences.expanded ?? false }
+    runtime.isUsageActive = { [weak self] in
+      (self?.usageWindow?.isVisible == true)
+        || (self?.remote.status.connectedDevices.isEmpty == false)
     }
-    runtime.isQuotaWidgetVisible = { [weak self] in self?.quotaWidget.preferences.visible ?? false }
     status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    statusMenu.delegate = self
+    status.menu = statusMenu
+    updateStatusButton()
     notifications = NotificationManager()
     notifications.jump = { [weak self] id in
       if let session = self?.store.byID[id] { self?.jump(session) }
@@ -54,8 +79,7 @@ import SwiftUI
     runtime.notifyDone = { [weak self] session in self?.notifications.send(session) }
     observeStore()
     do { try registerHotKey() } catch { report(error, "全局快捷键注册失败") }
-    panel.show()
-    quotaWidget.syncVisibility()
+    panel.syncVisibility()
     syncInstalledHook()
     showSettingsOnFirstLaunch()
     if let directory = ProcessInfo.processInfo.environment["SM_SNAPSHOT_DIR"] {
@@ -65,7 +89,6 @@ import SwiftUI
       Task { @MainActor [weak self] in
         try? await Task.sleep(for: .seconds(4))  // first reconcile has populated sessions
         self?.panel.writeSnapshots(to: URL(fileURLWithPath: directory))
-        self?.quotaWidget.writeSnapshots(to: URL(fileURLWithPath: directory))
         self?.writeSettingsSnapshot(to: URL(fileURLWithPath: directory))
         await self?.writeUsageSnapshot(to: URL(fileURLWithPath: directory))
       }
@@ -87,24 +110,33 @@ import SwiftUI
     if let hotKeyHandler { RemoveEventHandler(hotKeyHandler) }
   }
 
+  private var lastPanelExpanded = false
+
   private func observeStore() {
     withObservationTracking {
       _ = store.sessions
       _ = store.lastError
-      _ = runtime.agyQuota.snapshot
-      _ = quotaWidget.preferences.visible
-      rebuildMenu()
+      let expanded = panel.preferences.expanded
+      if expanded && !lastPanelExpanded {
+        Task { [weak self] in await self?.runtime.refreshSessionUsageNow() }
+      }
+      lastPanelExpanded = expanded
+      panel.update(sessions: store.sessions)
+      updateStatusButton()
     } onChange: { [weak self] in
       Task { @MainActor in self?.observeStore() }
     }
   }
 
-  private func rebuildMenu() {
+  private func updateStatusButton() {
     let attention = store.sessions.filter { [.needsPermission, .needsInput].contains($0.state) }
       .count
-    let image = NSImage(
-      systemSymbolName: StatusIconPolicy.symbolName(attention: attention),
-      accessibilityDescription: AppInfo.name)
+    let symbol = StatusIconPolicy.symbolName(attention: attention)
+    let state = StatusButtonState(symbol: symbol, attention: attention, hasError: store.lastError != nil)
+    guard state != lastStatusState else { return }
+    lastStatusState = state
+
+    let image = NSImage(systemSymbolName: symbol, accessibilityDescription: AppInfo.name)
     image?.isTemplate = true
     status.button?.image = image
     status.button?.contentTintColor =
@@ -112,7 +144,15 @@ import SwiftUI
     // Never let the item go blank: a missing symbol once made it invisible while keeping its slot.
     status.button?.title =
       attention > 0 ? " \(attention)" : (image == nil ? "SM" : "")
-    let menu = NSMenu()
+  }
+
+  func menuNeedsUpdate(_ menu: NSMenu) {
+    guard menu === statusMenu else { return }
+    populateMenu(menu)
+  }
+
+  private func populateMenu(_ menu: NSMenu) {
+    menu.removeAllItems()
     let versionItem = NSMenuItem(title: "\(AppInfo.name) \(AppInfo.shortVersion)", action: nil, keyEquivalent: "")
     versionItem.isEnabled = false
     menu.addItem(versionItem)
@@ -143,11 +183,11 @@ import SwiftUI
       quotaItem.isEnabled = false
       menu.addItem(quotaItem)
     }
-    let widgetItem = add(menu, "显示 Antigravity 额度小组件", #selector(toggleQuotaWidget))
-    widgetItem.state = quotaWidget.preferences.visible ? .on : .off
+    let widgetItem = add(menu, "显示桌面小组件", #selector(toggleDesktopWidget))
+    widgetItem.state = panel.preferences.visible ? .on : .off
+    add(menu, "展开 / 收起主面板", #selector(togglePanelExpanded), key: "s", modifiers: [.option, .command])
     add(menu, "刷新 Antigravity 额度", #selector(refreshAgyQuota))
     menu.addItem(.separator())
-    add(menu, "显示/隐藏悬浮窗", #selector(togglePanel), key: "s", modifiers: [.option, .command])
     add(menu, "全部标为已读", #selector(markRead))
     let login = add(menu, "开机启动", #selector(toggleLogin))
     login.state = SMAppService.mainApp.status == .enabled ? .on : .off
@@ -157,7 +197,6 @@ import SwiftUI
     if store.lastError != nil { add(menu, "查看当前错误", #selector(showError)) }
     menu.addItem(.separator())
     add(menu, "退出", #selector(quit), key: "q")
-    status.menu = menu
   }
 
   @discardableResult private func add(
@@ -170,10 +209,10 @@ import SwiftUI
     menu.addItem(item)
     return item
   }
-  @objc private func togglePanel() { panel.toggle() }
-  @objc private func toggleQuotaWidget() {
-    quotaWidget.toggle()
-    if quotaWidget.preferences.visible {
+  @objc private func togglePanelExpanded() { panel.toggleExpanded() }
+  @objc private func toggleDesktopWidget() {
+    panel.toggleVisible()
+    if panel.preferences.visible {
       let stale = runtime.agyQuota.snapshot.map { Date().timeIntervalSince($0.updatedAt) >= 300 } ?? true
       if stale { Task { await runtime.refreshAgyQuota(userInitiated: false) } }
     }
@@ -195,7 +234,7 @@ import SwiftUI
       } else {
         try SMAppService.mainApp.register()
       }
-      rebuildMenu()
+      populateMenu(statusMenu)
     } catch { report(error, "开机启动设置失败") }
   }
   @objc private func showError() {
@@ -233,13 +272,22 @@ import SwiftUI
       },
       report: { [weak self] error, context in self?.report(error, context) },
       remote: remote,
-      quotaWidget: quotaWidget.preferences)
+      panel: panel.preferences)
   }
 
   @objc private func showSettings() {
     if settingsWindow == nil { settingsWindow = makeSettingsWindow() }
     settingsWindow?.makeKeyAndOrderFront(nil)
     NSApp.activate()
+  }
+
+  private func showPetSettings() {
+    showSettings()
+    if let tabs = settingsWindow?.contentViewController as? NSTabViewController,
+      let index = SettingsTab.allCases.firstIndex(of: .pet)
+    {
+      tabs.selectedTabViewItemIndex = index
+    }
   }
 
   @objc private func showUsage() {
@@ -353,7 +401,7 @@ import SwiftUI
       { _, _, context in
         guard let context else { return OSStatus(eventNotHandledErr) }
         let delegate = Unmanaged<AppDelegate>.fromOpaque(context).takeUnretainedValue()
-        Task { @MainActor in delegate.togglePanel() }
+        Task { @MainActor in delegate.togglePanelExpanded() }
         return noErr
       }, 1, &event, Unmanaged.passUnretained(self).toOpaque(), &hotKeyHandler)
     guard result == noErr else { throw MonitorError.system("InstallEventHandler", result) }

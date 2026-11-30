@@ -120,7 +120,7 @@ public struct PiProcess: Sendable, Equatable {
 
 public enum PiDiscovery {
   public static func runningTUIs() throws -> [PiProcess] {
-    try ProcessIdentity.listAll().compactMap { process in
+    try ProcessIdentity.listAll(executables: ["pi", "node"], requireTTY: true).compactMap { process in
       guard let tty = process.tty, isPi(process) else { return nil }
       return PiProcess(
         pid: process.pid, tty: tty, cwd: ProcessIdentity.cwd(pid: process.pid),

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Codex CLI (0.163) hooks, verified against real captures (docs/payload-samples/codex-*):
@@ -142,7 +143,7 @@ public enum CodexDiscovery {
   ]
 
   public static func runningTUIs() throws -> [CodexProcess] {
-    try ProcessIdentity.listAll().compactMap { process in
+    try ProcessIdentity.listAll(executables: ["codex"], requireTTY: true).compactMap { process in
       guard process.executable == "codex", let tty = process.tty else { return nil }
       return classify(
         pid: process.pid, tty: tty, arguments: ProcessIdentity.arguments(pid: process.pid) ?? [],
@@ -199,15 +200,39 @@ public enum CodexRolloutIndex {
 
   /// Rollouts under YYYY/MM/DD folders modified since `since`, newest first.
   static func recentRollouts(root: URL, since: Date?) -> [URL] {
-    let keys: [URLResourceKey] = [.contentModificationDateKey]
+    let keys: [URLResourceKey] = [.contentModificationDateKey, .isDirectoryKey]
     guard
       let walker = FileManager.default.enumerator(
         at: root, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])
     else { return [] }
+    let cutoffParts: [String]? = since.map { date in
+      let cutoff = date.addingTimeInterval(-86_400)
+      let c = Calendar.current.dateComponents([.year, .month, .day], from: cutoff)
+      return [
+        String(format: "%04d", c.year ?? 0),
+        String(format: "%02d", c.month ?? 0),
+        String(format: "%02d", c.day ?? 0),
+      ]
+    }
+    let rootComponents = root.standardizedFileURL.pathComponents
     var found: [(URL, Date)] = []
-    for case let url as URL in walker where url.pathExtension == "jsonl" {
-      guard url.lastPathComponent.hasPrefix("rollout-"),
-        let modified = (try? url.resourceValues(forKeys: Set(keys)))?.contentModificationDate,
+    for case let url as URL in walker {
+      let values = try? url.resourceValues(forKeys: Set(keys))
+      if values?.isDirectory == true {
+        if let cutoffParts {
+          let rel = Array(url.standardizedFileURL.pathComponents.dropFirst(rootComponents.count))
+          if !rel.isEmpty, rel.count <= 3 {
+            let prefix = cutoffParts.prefix(rel.count)
+            if rel.lexicographicallyPrecedes(prefix) {
+              walker.skipDescendants()
+            }
+          }
+        }
+        continue
+      }
+      guard url.pathExtension == "jsonl",
+        url.lastPathComponent.hasPrefix("rollout-"),
+        let modified = values?.contentModificationDate,
         since.map({ modified >= $0 }) ?? true
       else { continue }
       found.append((url, modified))
@@ -231,26 +256,74 @@ public enum CodexRolloutIndex {
 }
 
 public enum CodexRolloutReader {
+  private struct CachedTail {
+    var size: UInt64
+    var mtime: Date?
+    var lifecycle: String?
+    var hasLifecycle = false
+    var turnEnd: TurnEnd?
+    var hasTurnEnd = false
+  }
+
+  private static let cacheLock = NSLock()
+  nonisolated(unsafe) private static var tailCache: [String: CachedTail] = [:]
+  nonisolated(unsafe) private static let isoFormatter: ISO8601DateFormatter = {
+    let iso = ISO8601DateFormatter()
+    iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return iso
+  }()
+  private static let isoLock = NSLock()
+
+  private static func fileStamp(_ url: URL) -> (size: UInt64, mtime: Date?)? {
+    var st = stat()
+    guard stat(url.path, &st) == 0 else { return nil }
+    let mtime = Date(
+      timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec)
+        + TimeInterval(st.st_mtimespec.tv_nsec) / 1_000_000_000)
+    return (UInt64(max(0, st.st_size)), mtime)
+  }
+
   /// Whether the latest turn in the rollout is still running (task_started without an end).
   public static func turnRunning(_ url: URL) throws -> Bool {
     try lastLifecycle(url) == "task_started"
   }
 
   static func lastLifecycle(_ url: URL) throws -> String? {
+    let stamp = fileStamp(url)
+    if let stamp,
+      let cached = cacheLock.withLock({ tailCache[url.path] }),
+      cached.hasLifecycle, cached.size == stamp.size, cached.mtime == stamp.mtime
+    {
+      return cached.lifecycle
+    }
     guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
     defer { handle.closeFile() }
     let size = try handle.seekToEnd()
     let limit: UInt64 = 256 * 1024
     try handle.seek(toOffset: size > limit ? size - limit : 0)
     guard let data = try handle.read(upToCount: Int(limit)) else { return nil }
+    var found: String?
     for line in data.split(separator: 10).reversed() {
       guard let json = try? JSONDecoder().decode(JSONValue.self, from: Data(line)),
         json["type"]?.string == "event_msg", let type = json["payload"]?["type"]?.string,
         ["task_started", "task_complete", "turn_aborted"].contains(type)
       else { continue }
-      return type
+      found = type
+      break
     }
-    return nil
+    if let stamp {
+      cacheLock.withLock {
+        if tailCache.count >= 64, tailCache[url.path] == nil { tailCache.removeAll() }
+        var entry = tailCache[url.path] ?? CachedTail(size: stamp.size, mtime: stamp.mtime)
+        if entry.size != stamp.size || entry.mtime != stamp.mtime {
+          entry = CachedTail(size: stamp.size, mtime: stamp.mtime)
+        }
+        entry.lifecycle = found
+        entry.hasLifecycle = true
+        tailCache[url.path] = entry
+      }
+    }
+    return found
   }
 
   public struct TurnEnd: Sendable, Equatable {
@@ -262,6 +335,13 @@ public enum CodexRolloutReader {
   /// Reads at most the final 256KB; returns nil when the latest turn is still running.
   public static func lastTurnEnd(_ url: URL) throws -> TurnEnd? {
     guard url.pathExtension == "jsonl" else { throw MonitorError.invalid("rollout must be .jsonl") }
+    let stamp = fileStamp(url)
+    if let stamp,
+      let cached = cacheLock.withLock({ tailCache[url.path] }),
+      cached.hasTurnEnd, cached.size == stamp.size, cached.mtime == stamp.mtime
+    {
+      return cached.turnEnd
+    }
     let handle = try FileHandle(forReadingFrom: url)
     defer { handle.closeFile() }
     let size = try handle.seekToEnd()
@@ -271,8 +351,7 @@ public enum CodexRolloutReader {
     guard let data = try handle.read(upToCount: Int(limit)) else { return nil }
     var lines = data.split(separator: 10)
     if offset > 0, !lines.isEmpty { lines.removeFirst() }
-    let iso = ISO8601DateFormatter()
-    iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    var result: TurnEnd?
     for (index, line) in lines.reversed().enumerated() {
       let json: JSONValue
       do { json = try JSONDecoder().decode(JSONValue.self, from: Data(line)) } catch {
@@ -283,14 +362,31 @@ public enum CodexRolloutReader {
       guard json["type"]?.string == "event_msg", let type = json["payload"]?["type"]?.string
       else { continue }
       switch type {
-      case "task_started": return nil
+      case "task_started":
+        result = nil
+        break
       case "task_complete", "turn_aborted":
-        let at = json["timestamp"]?.string.flatMap(iso.date(from:)) ?? Date.distantPast
-        return TurnEnd(aborted: type == "turn_aborted", at: at)
+        let at = json["timestamp"]?.string.flatMap { text in
+          isoLock.withLock { isoFormatter.date(from: text) }
+        } ?? Date.distantPast
+        result = TurnEnd(aborted: type == "turn_aborted", at: at)
       default: continue
       }
+      break
     }
-    return nil
+    if let stamp {
+      cacheLock.withLock {
+        if tailCache.count >= 64, tailCache[url.path] == nil { tailCache.removeAll() }
+        var entry = tailCache[url.path] ?? CachedTail(size: stamp.size, mtime: stamp.mtime)
+        if entry.size != stamp.size || entry.mtime != stamp.mtime {
+          entry = CachedTail(size: stamp.size, mtime: stamp.mtime)
+        }
+        entry.turnEnd = result
+        entry.hasTurnEnd = true
+        tailCache[url.path] = entry
+      }
+    }
+    return result
   }
 }
 
