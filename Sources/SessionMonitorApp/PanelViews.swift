@@ -217,15 +217,20 @@ extension Session {
   }
   var detail: String {
     switch state {
-    case .working: currentTool ?? "正在处理"
-    case .needsPermission, .needsInput: attentionMessage ?? stateLabel
+    case .working:
+      if runningSubagents > 0 {
+        let label = "子代理 \(runningSubagents)"
+        return currentTool.map { "\(label) · \($0)" } ?? "\(label) 运行中"
+      }
+      return currentTool ?? "正在处理"
+    case .needsPermission, .needsInput: return attentionMessage ?? stateLabel
     case .done:
       if runningSubagents > 0 {
-        "已完成（后台子代理 \(runningSubagents) 个运行中）"
+        return "已完成（后台子代理 \(runningSubagents) 个运行中）"
       } else {
-        "\(stateLabel)：\(lastAssistantSnippet ?? "")"
+        return "\(stateLabel)：\(lastAssistantSnippet ?? "")"
       }
-    default: stateLabel
+    default: return stateLabel
     }
   }
 }

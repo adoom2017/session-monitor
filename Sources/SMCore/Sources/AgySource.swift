@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 
 public struct AgySource: AgentSource {
   public let kind = AgentKind.agy
@@ -16,6 +17,7 @@ public struct AgySource: AgentSource {
   let lookupPane: @Sendable (String) async throws -> String?
   let capturePane: @Sendable (Session) async throws -> String
   let home: URL
+  let subagents = AgySubagentIndex()
 
   public init(
     home: URL = FileManager.default.homeDirectoryForCurrentUser,
@@ -39,7 +41,7 @@ public struct AgySource: AgentSource {
       "cwd": payload["cwd"] ?? .null,
       "transcript_path": payload["transcriptPath"] ?? .null,
     ])
-    return try HookNormalizer.normalize(mapped, kind: kind, override: { name, _ in
+    var event = try HookNormalizer.normalize(mapped, kind: kind, override: { name, _ in
       switch name {
       case "SessionStart": return .sessionStart(reason: nil)
       case "PreInvocation": return .promptSubmitted
@@ -66,6 +68,12 @@ public struct AgySource: AgentSource {
       default: throw MonitorError.unsupported("agy hook \(singleLine(name, limit: 80))")
       }
     })
+    if let parent = subagents.parent(of: event.sessionId, pid: envelope.agentPid, home: home) {
+      event.agentId = event.sessionId
+      event.sessionId = parent
+      event.terminal = TerminalInfo()
+    }
+    return event
   }
 
   static func toolSummary(tool: String, args: JSONValue?) -> String? {
@@ -191,6 +199,19 @@ public struct AgySource: AgentSource {
     for pid in Set(sessions.compactMap(\.pid)) { liveness[pid] = try ProcessLiveness.isAlive(pid) }
     let now = Date()
     await store.reconcile(files: [], liveness: liveness, now: now)
+    let liveAgy = await store.sessions.filter {
+      $0.kind == .agy && $0.state != .ended
+        && !$0.currentSessionId.hasPrefix(SessionStore.pendingSessionPrefix)
+    }
+    if !liveAgy.isEmpty {
+      let counts = subagents.runningCounts(
+        for: Set(liveAgy.map(\.currentSessionId)), home: home)
+      for session in liveAgy {
+        await store.setRunningSubagents(
+          counts[session.currentSessionId] ?? 0, id: session.id,
+          sessionID: session.currentSessionId)
+      }
+    }
     // Re-read: the liveness pass may have ended sessions, which must not be revived below.
     for session in await store.sessions
     where session.kind == .agy && session.terminal.tmuxPane != nil
@@ -209,7 +230,9 @@ public struct AgySource: AgentSource {
           await store.applyExternalPermissionApproved(id: session.id, at: now)
         }
       case .idle:
-        await store.applyExternalTurnEnd(id: session.id, aborted: true, at: now)
+        if session.runningSubagents == 0 {
+          await store.applyExternalTurnEnd(id: session.id, aborted: true, at: now)
+        }
       case nil:
         break
       }
@@ -352,5 +375,201 @@ public enum AgyTranscriptReader {
       }
     }
     return result
+  }
+}
+
+/// Resolves Antigravity CLI subagents and swarm workers to their root parent conversation,
+/// and counts currently running child conversations per root.
+final class AgySubagentIndex: @unchecked Sendable {
+  private let lock = NSLock()
+  private var parentCache: [String: String] = [:]
+  private var rootByPID: [Int32: String] = [:]
+
+  func parent(of conversationID: String, pid: Int32?, home: URL) -> String? {
+    if let cached = lock.withLock({ parentCache[conversationID] }) {
+      return cached
+    }
+    let contextRoot = pid.flatMap { AgyContext.latestConversationID(home: home, pid: $0) }
+    if contextRoot == conversationID {
+      if let pid { lock.withLock { rootByPID[pid] = conversationID } }
+      return nil
+    }
+    let cachedRoot = pid.flatMap { p in lock.withLock { rootByPID[p] } }
+    var candidates: [String] = []
+    for candidate in [contextRoot, cachedRoot] {
+      if let candidate, candidate != conversationID, !candidates.contains(candidate) {
+        candidates.append(candidate)
+      }
+    }
+    for candidate in candidates where isDirectChild(conversationID, of: candidate, home: home) {
+      cacheParent(candidate, for: conversationID, pid: pid)
+      return candidate
+    }
+    if let root = rootParentInDatabase(of: conversationID, home: home) {
+      cacheParent(root, for: conversationID, pid: pid)
+      return root
+    }
+    if let pid { lock.withLock { rootByPID[pid] = conversationID } }
+    return nil
+  }
+
+  func runningCounts(for roots: Set<String>, home: URL) -> [String: Int] {
+    var counts: [String: Int] = [:]
+    let dbURL = databaseURL(home: home)
+    if FileManager.default.fileExists(atPath: dbURL.path), let db = openReadOnlyDatabase(dbURL) {
+      defer { sqlite3_close(db) }
+      let sql = """
+        SELECT conversation_id, parent_conversation_id
+        FROM conversation_summaries
+        WHERE status = 'CASCADE_RUN_STATUS_RUNNING'
+          AND killed = 0
+          AND parent_conversation_id != ''
+        """
+      var stmt: OpaquePointer?
+      if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
+        defer { sqlite3_finalize(stmt) }
+        var pairs: [(String, String)] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+          guard let cID = sqlite3_column_text(stmt, 0),
+            let pID = sqlite3_column_text(stmt, 1)
+          else { continue }
+          pairs.append((String(cString: cID), String(cString: pID)))
+        }
+        var lookupStmt: OpaquePointer?
+        let lookupSQL =
+          "SELECT parent_conversation_id FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1"
+        let hasLookup = sqlite3_prepare_v2(db, lookupSQL, -1, &lookupStmt, nil) == SQLITE_OK
+        defer { if hasLookup { sqlite3_finalize(lookupStmt) } }
+        for (_, parentID) in pairs {
+          let root: String?
+          if roots.contains(parentID) {
+            root = parentID
+          } else if hasLookup, let lookupStmt {
+            root = walkToRoot(from: parentID, roots: roots, stmt: lookupStmt)
+          } else {
+            root = nil
+          }
+          if let root, roots.contains(root) {
+            counts[root, default: 0] += 1
+          }
+        }
+      }
+    }
+    for root in roots {
+      let working = workingSwarmMemberCount(root: root, home: home)
+      if working > 0 {
+        counts[root] = max(counts[root] ?? 0, working)
+      }
+    }
+    return counts
+  }
+
+  private func cacheParent(_ parent: String, for child: String, pid: Int32?) {
+    lock.withLock {
+      if parentCache.count >= 512, parentCache[child] == nil {
+        parentCache.removeAll()
+      }
+      parentCache[child] = parent
+      if let pid { rootByPID[pid] = parent }
+    }
+  }
+
+  private func isDirectChild(_ child: String, of parent: String, home: URL) -> Bool {
+    let sysDir = AgySource.brainDirectory(home: home)
+      .appendingPathComponent(parent)
+      .appendingPathComponent(".system_generated")
+    let subagentFile = sysDir.appendingPathComponent("subagents/\(child).json")
+    if FileManager.default.fileExists(atPath: subagentFile.path) {
+      return true
+    }
+    let membersFile = sysDir.appendingPathComponent("swarm/members.json")
+    guard let data = try? Data(contentsOf: membersFile),
+      let json = try? JSONDecoder().decode(JSONValue.self, from: data),
+      let members = json["members"]?.object
+    else { return false }
+    return members.values.contains { member in
+      member["role"]?.string != "coordinator" && member["conversation_id"]?.string == child
+    }
+  }
+
+  private func workingSwarmMemberCount(root: String, home: URL) -> Int {
+    let membersFile = AgySource.brainDirectory(home: home)
+      .appendingPathComponent(root)
+      .appendingPathComponent(".system_generated/swarm/members.json")
+    guard let data = try? Data(contentsOf: membersFile),
+      let json = try? JSONDecoder().decode(JSONValue.self, from: data),
+      let members = json["members"]?.object
+    else { return 0 }
+    return members.values.count { member in
+      member["role"]?.string != "coordinator"
+        && member["killed"]?.bool != true
+        && member["phase"]?.string == "RUNNING"
+        && member["wake_mode"]?.string == "working"
+    }
+  }
+
+  private func databaseURL(home: URL) -> URL {
+    home.appendingPathComponent(".gemini/antigravity-cli/conversation_summaries.db")
+  }
+
+  private func openReadOnlyDatabase(_ url: URL) -> OpaquePointer? {
+    var db: OpaquePointer?
+    let rc = sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil)
+    guard rc == SQLITE_OK, let db else {
+      if let db { sqlite3_close(db) }
+      return nil
+    }
+    sqlite3_busy_timeout(db, 50)
+    return db
+  }
+
+  private func rootParentInDatabase(of conversationID: String, home: URL) -> String? {
+    let dbURL = databaseURL(home: home)
+    guard FileManager.default.fileExists(atPath: dbURL.path),
+      let db = openReadOnlyDatabase(dbURL)
+    else { return nil }
+    defer { sqlite3_close(db) }
+    var stmt: OpaquePointer?
+    let sql =
+      "SELECT parent_conversation_id FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1"
+    guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
+    defer { sqlite3_finalize(stmt) }
+    var current = conversationID
+    var root: String?
+    var visited: Set<String> = [conversationID]
+    for _ in 0..<8 {
+      let next = parentRow(for: current, stmt: stmt)
+      guard let next, !next.isEmpty, visited.insert(next).inserted else { break }
+      root = next
+      current = next
+    }
+    return root
+  }
+
+  private func walkToRoot(from start: String, roots: Set<String>, stmt: OpaquePointer) -> String? {
+    var current = start
+    var visited: Set<String> = [start]
+    for _ in 0..<8 {
+      if roots.contains(current) { return current }
+      guard let next = parentRow(for: current, stmt: stmt), !next.isEmpty,
+        visited.insert(next).inserted
+      else { return nil }
+      current = next
+    }
+    return roots.contains(current) ? current : nil
+  }
+
+  private func parentRow(for conversationID: String, stmt: OpaquePointer) -> String? {
+    defer {
+      sqlite3_reset(stmt)
+      sqlite3_clear_bindings(stmt)
+    }
+    return conversationID.withCString { cStr in
+      guard sqlite3_bind_text(stmt, 1, cStr, -1, nil) == SQLITE_OK,
+        sqlite3_step(stmt) == SQLITE_ROW,
+        let col = sqlite3_column_text(stmt, 0)
+      else { return nil }
+      return String(cString: col)
+    }
   }
 }

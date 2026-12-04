@@ -75,11 +75,18 @@ import Observation
 
   /// Codex 0.163 runs a TUI's hooks in the shared app-server daemon, so they carry no pid. A TUI
   /// found before its first prompt has no thread id yet; the first thread in its directory is its
-  /// own. Only an unambiguous match (one waiting TUI in that directory) is used.
+  /// own. Only an unambiguous match (prior thread id, or one waiting TUI in that directory) is used.
   private func pendingTUI(for event: AgentEvent) -> Session? {
-    guard event.kind == .codex, event.agentId == nil, let cwd = event.cwd else { return nil }
+    guard event.kind == .codex, event.agentId == nil else { return nil }
+    if case .sessionEnd = event.type { return nil }
+    let byPrevious = byID.values.filter {
+      $0.kind == .codex && $0.pid != nil && $0.state != .ended && $0.source == .processScan
+        && $0.previousSessionId == event.sessionId
+    }
+    if byPrevious.count == 1 { return byPrevious.first }
+    guard let cwd = event.cwd else { return nil }
     let waiting = byID.values.filter {
-      $0.kind == .codex && $0.pid != nil && $0.cwd == cwd
+      $0.kind == .codex && $0.pid != nil && $0.state != .ended && $0.cwd == cwd
         && $0.currentSessionId.hasPrefix(Self.pendingSessionPrefix)
     }
     return waiting.count == 1 ? waiting.first : nil
@@ -152,16 +159,45 @@ import Observation
     byID[id] = s
   }
 
+  public func setRunningSubagents(_ count: Int, id: String, sessionID: String) {
+    let clamped = max(0, count)
+    guard var s = byID[id], s.currentSessionId == sessionID, s.runningSubagents != clamped else {
+      return
+    }
+    s.runningSubagents = clamped
+    byID[id] = s
+  }
+
   /// Folds rows keyed by session id into the pid row of the same session. They arise when events
   /// without a usable pid arrive before the process row knows its session id (e.g. a Codex TUI
   /// whose hooks run in the shared app-server daemon). The newer state wins; terminal facts and
   /// identity always come from the pid row; a stale ended row (quit, then resume) is dropped.
   public func mergeSessionIDDuplicates() {
-    for pidRow in byID.values where pidRow.pid != nil {
-      let sidKey = Session.key(kind: pidRow.kind, pid: nil, sessionId: pidRow.currentSessionId)
+    for pidRow in byID.values where pidRow.pid != nil && pidRow.state != .ended {
+      let directKey = Session.key(kind: pidRow.kind, pid: nil, sessionId: pidRow.currentSessionId)
+      let sidKey: String
+      if byID[directKey] != nil {
+        sidKey = directKey
+      } else if pidRow.kind == .codex, pidRow.source == .processScan,
+        let prev = pidRow.previousSessionId
+      {
+        let prevKey = Session.key(kind: .codex, pid: nil, sessionId: prev)
+        guard let prevSidRow = byID[prevKey], prevSidRow.state != .ended,
+          !byID.values.contains(where: {
+            $0.id != pidRow.id && $0.pid != nil && $0.state != .ended
+              && $0.currentSessionId == prev
+          })
+        else { continue }
+        sidKey = prevKey
+      } else {
+        continue
+      }
       guard let sidRow = byID[sidKey], var merged = byID[pidRow.id] else { continue }
       byID.removeValue(forKey: sidKey)
-      if sidRow.state != .ended, sidRow.lastEventAt > merged.lastEventAt {
+      if sidRow.state != .ended,
+        merged.source == .processScan || sidRow.lastEventAt > merged.lastEventAt
+      {
+        merged.currentSessionId = sidRow.currentSessionId
         merged.state = sidRow.state
         merged.stateSince = sidRow.stateSince
         merged.unread = sidRow.unread
@@ -171,6 +207,7 @@ import Observation
         merged.runningSubagents = sidRow.runningSubagents
         merged.lastEventAt = sidRow.lastEventAt
         merged.transcriptPath = sidRow.transcriptPath ?? merged.transcriptPath
+        merged.usage = sidRow.usage ?? merged.usage
         merged.source = .hooks
       }
       byID[pidRow.id] = merged
@@ -194,13 +231,16 @@ import Observation
       }
     }
     @discardableResult
-    func create(sessionID: String?, rolloutPath: String?, terminal: TerminalInfo) -> Session {
+    func create(
+      sessionID: String?, rolloutPath: String?, terminal: TerminalInfo, previousSessionId: String?
+    ) -> Session {
       var created = Session(
         event: AgentEvent(
           kind: .codex, sessionId: sessionID ?? "\(Self.pendingSessionPrefix)\(process.pid)",
           agentPid: process.pid,
           cwd: process.cwd, transcriptPath: rolloutPath, at: now, type: .sessionStart(reason: nil),
           terminal: terminal))
+      created.previousSessionId = previousSessionId
       created.source = .processScan
       created.state = running == true ? .working : .idle
       byID[id] = created
@@ -209,23 +249,33 @@ import Observation
     guard var s = byID[id] else {
       let created = create(
         sessionID: sessionID, rolloutPath: rolloutPath,
-        terminal: TerminalInfo(tmuxPane: tmuxPane, tty: process.tty))
+        terminal: TerminalInfo(tmuxPane: tmuxPane, tty: process.tty),
+        previousSessionId: process.resumeID)
       recordDiagnostic("发现运行中的 Codex 会话 \(process.pid)（\(created.projectName)），等待其 hook 事件。")
       return
     }
     // The thread ended (SessionEnd) but the TUI still runs: /new or /clear started another thread,
     // which has no rollout until its first prompt. Wait for it like a fresh TUI (pending id), so
-    // its pid-less hooks attach here; never re-adopt the ended thread.
+    // its pid-less hooks attach here; never re-adopt the ended thread, but keep its id as
+    // previousSessionId in case SessionEnd came from a daemon restart rather than /new.
     if s.state == .ended {
       var terminal = s.terminal
       terminal.tty = process.tty
       if let tmuxPane { terminal.tmuxPane = tmuxPane }
-      create(sessionID: nil, rolloutPath: nil, terminal: terminal)
+      let prior =
+        s.currentSessionId.hasPrefix(Self.pendingSessionPrefix)
+        ? (s.previousSessionId ?? process.resumeID)
+        : s.currentSessionId
+      create(
+        sessionID: nil, rolloutPath: nil, terminal: terminal, previousSessionId: prior)
       recordDiagnostic("Codex 会话 \(process.pid)（\(s.projectName)）结束了上一个对话但仍在运行，等待新对话的 hook 事件。")
       return
     }
     if s.terminal.tty == nil { s.terminal.tty = process.tty }
     if s.terminal.tmuxPane == nil, let tmuxPane { s.terminal.tmuxPane = tmuxPane }
+    if s.previousSessionId == nil, let resumeID = process.resumeID {
+      s.previousSessionId = resumeID
+    }
     // The thread appeared after the TUI was found (first prompt): adopt it, so a row built from
     // its pid-less hooks merges into this one (mergeSessionIDDuplicates).
     if s.currentSessionId.hasPrefix(Self.pendingSessionPrefix), let sessionID {

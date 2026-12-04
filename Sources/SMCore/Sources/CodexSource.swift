@@ -76,15 +76,17 @@ public struct CodexSource: AgentSource {
       codexRows.filter { $0.currentSessionId.hasPrefix(SessionStore.pendingSessionPrefix) }
         .compactMap { row in row.pid.map { ($0, row.stateSince) } },
       uniquingKeysWith: max)
-    for process in try discover() {
+    let processes = try discover()
+    let unresolved = processes.filter { !known.contains($0.pid) || pending[$0.pid] != nil }
+    let assigned = Set(
+      codexRows.filter {
+        $0.pid != nil && $0.state != .ended
+          && !$0.currentSessionId.hasPrefix(SessionStore.pendingSessionPrefix)
+      }.map(\.currentSessionId))
+    let matches = CodexRolloutIndex.matches(for: unresolved, after: pending, excluding: assigned)
+    for process in processes {
       let isNew = !known.contains(process.pid)
-      // A fresh TUI has no rollout until its first prompt: keep looking until it appears. Only
-      // rollouts written since the row began waiting count: after /new the previous thread's
-      // rollout is still the newest one in the directory.
-      let rollout =
-        isNew
-        ? CodexRolloutIndex.find(for: process)
-        : pending[process.pid].flatMap { CodexRolloutIndex.find(for: process, after: $0) }
+      let rollout = matches[process.pid]
       let pane = isNew ? try await Jumper.tmuxPane(forTTY: process.tty) : nil
       await store.upsertScannedCodex(
         process, sessionID: rollout?.sessionID, rolloutPath: rollout?.path, tmuxPane: pane,
@@ -173,15 +175,46 @@ public enum CodexRolloutIndex {
     public var path: String
   }
 
+  /// Rollout files have no PID: same-directory processes without a `resume <id>` wait for hooks
+  /// when ambiguous, and no rollout already owned by another live TUI is assigned twice.
+  static func matches(
+    for processes: [CodexProcess], after: [Int32: Date], excluding assigned: Set<String>,
+    root: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
+      ".codex/sessions")
+  ) -> [Int32: Match] {
+    var used = assigned
+    var result: [Int32: Match] = [:]
+    var byDirectory: [CodexProcess] = []
+    for process in processes {
+      if after[process.pid] == nil, process.resumeID != nil {
+        if let match = find(for: process, after: nil, excluding: used, root: root) {
+          result[process.pid] = match
+          used.insert(match.sessionID)
+        }
+      } else {
+        byDirectory.append(process)
+      }
+    }
+    for group in Dictionary(grouping: byDirectory, by: \.cwd).values where group.count == 1 {
+      let process = group[0]
+      if let match = find(for: process, after: after[process.pid], excluding: used, root: root) {
+        result[process.pid] = match
+        used.insert(match.sessionID)
+      }
+    }
+    return result
+  }
+
   /// The rollout of a TUI: by `resume <id>`, else the newest rollout in the same directory that
   /// was written after the process started (and after `after`). Nil for a fresh TUI before its
   /// first prompt.
   public static func find(
-    for process: CodexProcess, after: Date? = nil,
+    for process: CodexProcess, after: Date? = nil, excluding assigned: Set<String> = [],
     root: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
       ".codex/sessions")
   ) -> Match? {
     if after == nil, let id = process.resumeID {
+      guard !assigned.contains(id) else { return nil }
       // A resumed conversation's rollout was modified before the new TUI process started.
       let files = recentRollouts(root: root, since: nil)
       return files.first { $0.lastPathComponent.contains(id) }.map {
@@ -192,7 +225,9 @@ public enum CodexRolloutIndex {
     let files = recentRollouts(root: root, since: since)
     guard let cwd = process.cwd else { return nil }
     for file in files {
-      guard let meta = sessionMeta(file), meta.cwd == cwd else { continue }
+      guard let meta = sessionMeta(file), meta.cwd == cwd, !assigned.contains(meta.id) else {
+        continue
+      }
       return Match(sessionID: meta.id, path: file.path)
     }
     return nil
@@ -200,39 +235,15 @@ public enum CodexRolloutIndex {
 
   /// Rollouts under YYYY/MM/DD folders modified since `since`, newest first.
   static func recentRollouts(root: URL, since: Date?) -> [URL] {
-    let keys: [URLResourceKey] = [.contentModificationDateKey, .isDirectoryKey]
+    let keys: [URLResourceKey] = [.contentModificationDateKey]
     guard
       let walker = FileManager.default.enumerator(
         at: root, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])
     else { return [] }
-    let cutoffParts: [String]? = since.map { date in
-      let cutoff = date.addingTimeInterval(-86_400)
-      let c = Calendar.current.dateComponents([.year, .month, .day], from: cutoff)
-      return [
-        String(format: "%04d", c.year ?? 0),
-        String(format: "%02d", c.month ?? 0),
-        String(format: "%02d", c.day ?? 0),
-      ]
-    }
-    let rootComponents = root.standardizedFileURL.pathComponents
     var found: [(URL, Date)] = []
-    for case let url as URL in walker {
-      let values = try? url.resourceValues(forKeys: Set(keys))
-      if values?.isDirectory == true {
-        if let cutoffParts {
-          let rel = Array(url.standardizedFileURL.pathComponents.dropFirst(rootComponents.count))
-          if !rel.isEmpty, rel.count <= 3 {
-            let prefix = cutoffParts.prefix(rel.count)
-            if rel.lexicographicallyPrecedes(prefix) {
-              walker.skipDescendants()
-            }
-          }
-        }
-        continue
-      }
-      guard url.pathExtension == "jsonl",
-        url.lastPathComponent.hasPrefix("rollout-"),
-        let modified = values?.contentModificationDate,
+    for case let url as URL in walker where url.pathExtension == "jsonl" {
+      guard url.lastPathComponent.hasPrefix("rollout-"),
+        let modified = (try? url.resourceValues(forKeys: Set(keys)))?.contentModificationDate,
         since.map({ modified >= $0 }) ?? true
       else { continue }
       found.append((url, modified))
@@ -241,16 +252,29 @@ public enum CodexRolloutIndex {
   }
 
   /// First line of a rollout: `session_meta` with the thread id and working directory.
+  /// Skips subagent rollouts (`parent_thread_id`) and empty settings-only rollouts.
   static func sessionMeta(_ url: URL) -> (id: String, cwd: String)? {
     guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
     defer { handle.closeFile() }
-    guard let head = try? handle.read(upToCount: 64 * 1024),
-      let line = head.split(separator: 10).first,
-      let json = try? JSONDecoder().decode(JSONValue.self, from: Data(line)),
+    guard let head = try? handle.read(upToCount: 64 * 1024) else { return nil }
+    let lines = head.split(separator: 10)
+    guard let firstLine = lines.first,
+      let json = try? JSONDecoder().decode(JSONValue.self, from: Data(firstLine)),
       json["type"]?.string == "session_meta",
+      json["payload"]?["parent_thread_id"]?.string == nil,
       let id = json["payload"]?["id"]?.string ?? json["payload"]?["session_id"]?.string,
       let cwd = json["payload"]?["cwd"]?.string
     else { return nil }
+    if head.count < 64 * 1024, lines.count >= 2 {
+      let settingsOnly = lines.dropFirst().allSatisfy { line in
+        guard let event = try? JSONDecoder().decode(JSONValue.self, from: Data(line)) else {
+          return false
+        }
+        return event["type"]?.string == "event_msg"
+          && event["payload"]?["type"]?.string == "thread_settings_applied"
+      }
+      if settingsOnly { return nil }
+    }
     return (id, cwd)
   }
 }

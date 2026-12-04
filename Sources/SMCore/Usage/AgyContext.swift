@@ -47,6 +47,10 @@ public struct AgyContext: Codable, Equatable, Sendable {
     return read(url)?.conversationID
   }
 
+  static func latestConversationID(home: URL, pid: Int32) -> String? {
+    read(snapshotURL(home: home, pid: pid))?.conversationID
+  }
+
   private static func snapshotURL(home: URL, pid: Int32) -> URL {
     home.appendingPathComponent(".session-monitor/agy-context/\(pid).json")
   }

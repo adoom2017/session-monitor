@@ -257,6 +257,9 @@ public struct Session: Identifiable, Sendable, Equatable {
   public let kind: AgentKind
   public var pid: Int32?
   public var currentSessionId: String
+  /// Last thread id of a running Codex TUI before it reset to pending (or its `resume <id>`),
+  /// so pid-less daemon hooks can re-associate unambiguously after a daemon restart.
+  public var previousSessionId: String?
   public var cwd: String?
   public var projectName: String
   public var explicitName: String?

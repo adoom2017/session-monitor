@@ -1,5 +1,6 @@
 import Foundation
 import SMProtocol
+import SQLite3
 import Testing
 
 @testable import SMCore
@@ -603,5 +604,231 @@ import Testing
     try Data("#!/bin/sh\n".utf8).write(to: bin)
     try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bin.path)
     #expect(AgyQuotaProbe.findExecutable(home: home, environment: [:]) == bin.path)
+  }
+
+  @Test @MainActor func swarmWorkersAndSubagentsAttachToParentWithoutFlippingState() throws {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+
+    let sysDir = AgySource.brainDirectory(home: home)
+      .appendingPathComponent("parent-1/.system_generated")
+    try FileManager.default.createDirectory(
+      at: sysDir.appendingPathComponent("subagents"), withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(
+      at: sysDir.appendingPathComponent("swarm"), withIntermediateDirectories: true)
+    try Data(#"{"conversationId":"worker-1"}"#.utf8).write(
+      to: sysDir.appendingPathComponent("subagents/worker-1.json"))
+    try Data(#"{"conversationId":"sub-1"}"#.utf8).write(
+      to: sysDir.appendingPathComponent("subagents/sub-1.json"))
+    try Data(
+      #"{"members":{"coordinator":{"conversation_id":"parent-1","role":"coordinator"},"monitor":{"conversation_id":"monitor-1","role":"worker"}}}"#
+        .utf8
+    ).write(to: sysDir.appendingPathComponent("swarm/members.json"))
+
+    let source = AgySource(home: home, discover: { [] })
+    let store = SessionStore()
+    let base = Date(timeIntervalSince1970: 1_796_000_000)
+
+    func hook(
+      _ name: String, conversation: String, offset: Double,
+      extra: [String: JSONValue] = [:]
+    ) -> HookEnvelope {
+      var body: [String: JSONValue] = [
+        "hookEventName": .string(name),
+        "conversationId": .string(conversation),
+        "cwd": .string("/work/app"),
+      ]
+      for (k, v) in extra { body[k] = v }
+      return HookEnvelope(
+        source: "agy", receivedAt: (base.timeIntervalSince1970 + offset) * 1000,
+        agentPid: 57582, payload: .object(body))
+    }
+
+    _ = try store.apply(source.normalize(hook("SessionStart", conversation: "parent-1", offset: 0)))
+    var row = try store.apply(
+      source.normalize(hook("PreInvocation", conversation: "parent-1", offset: 1)))
+    #expect(row.state == .working && row.currentSessionId == "parent-1")
+
+    // Worker runs tools, waits in swarm_wait, and fires Stop(fullyIdle: true):
+    // must attach as agentId and never mark parent done or unread.
+    _ = try store.apply(
+      source.normalize(hook("PreInvocation", conversation: "worker-1", offset: 2)))
+    row = try store.apply(
+      source.normalize(
+        hook(
+          "PreToolUse", conversation: "worker-1", offset: 3,
+          extra: [
+            "toolCall": .object([
+              "id": .string("t1"), "name": .string("run_command"),
+              "args": .object(["CommandLine": .string("swift test")]),
+            ])
+          ])))
+    #expect(row.currentTool == "run_command: swift test")
+    _ = try store.apply(
+      source.normalize(
+        hook(
+          "PostToolUse", conversation: "worker-1", offset: 4,
+          extra: ["toolCall": .object(["id": .string("t1"), "name": .string("run_command")])])))
+    _ = try store.apply(
+      source.normalize(
+        hook(
+          "PreToolUse", conversation: "worker-1", offset: 5,
+          extra: ["toolCall": .object(["id": .string("t2"), "name": .string("swarm_wait")])])))
+    row = try store.apply(
+      source.normalize(
+        hook(
+          "Stop", conversation: "worker-1", offset: 6,
+          extra: ["terminationReason": .string("NO_TOOL_CALL"), "fullyIdle": .bool(true)])))
+    #expect(store.sessions.count == 1)
+    #expect(row.currentSessionId == "parent-1" && row.state == .working && !row.unread)
+
+    // Subagent stop also stays on parent without switching session.
+    row = try store.apply(
+      source.normalize(
+        hook(
+          "Stop", conversation: "sub-1", offset: 7,
+          extra: ["terminationReason": .string("NO_TOOL_CALL"), "fullyIdle": .bool(true)])))
+    #expect(row.currentSessionId == "parent-1" && row.state == .working && !row.unread)
+
+    // Parent Stop(fullyIdle: false) keeps working, then Stop(fullyIdle: true) finishes.
+    row = try store.apply(
+      source.normalize(
+        hook(
+          "Stop", conversation: "parent-1", offset: 8,
+          extra: ["terminationReason": .string("NO_TOOL_CALL"), "fullyIdle": .bool(false)])))
+    #expect(row.state == .working && !row.unread)
+    row = try store.apply(
+      source.normalize(
+        hook(
+          "Stop", conversation: "parent-1", offset: 9,
+          extra: ["terminationReason": .string("NO_TOOL_CALL"), "fullyIdle": .bool(true)])))
+    #expect(row.state == .done && row.unread)
+
+    // Sleeping monitor wakes on cron and stops: must not revive parent from done.
+    _ = try store.apply(
+      source.normalize(hook("PreInvocation", conversation: "monitor-1", offset: 180)))
+    row = try store.apply(
+      source.normalize(
+        hook(
+          "Stop", conversation: "monitor-1", offset: 181,
+          extra: ["terminationReason": .string("NO_TOOL_CALL"), "fullyIdle": .bool(true)])))
+    #expect(row.currentSessionId == "parent-1" && row.state == .done)
+
+    // A new top-level conversation on the same PID switches normally.
+    row = try store.apply(
+      source.normalize(hook("PreInvocation", conversation: "parent-2", offset: 200)))
+    #expect(row.currentSessionId == "parent-2" && row.state == .working)
+  }
+
+  @Test @MainActor func nestedSubagentsResolveAndCountViaConversationSummariesSQLite() async throws {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let dbURL = home.appendingPathComponent(".gemini/antigravity-cli/conversation_summaries.db")
+    try FileManager.default.createDirectory(
+      at: dbURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+    var db: OpaquePointer?
+    #expect(sqlite3_open(dbURL.path, &db) == SQLITE_OK)
+    let opened = try #require(db)
+    let setupSQL = """
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        parent_conversation_id TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT '',
+        killed INTEGER NOT NULL DEFAULT 0
+      );
+      INSERT INTO conversation_summaries VALUES ('root-1', '', 'CASCADE_RUN_STATUS_RUNNING', 0);
+      INSERT INTO conversation_summaries VALUES ('worker-1', 'root-1', 'CASCADE_RUN_STATUS_RUNNING', 0);
+      INSERT INTO conversation_summaries VALUES ('helper-1', 'worker-1', 'CASCADE_RUN_STATUS_RUNNING', 0);
+      INSERT INTO conversation_summaries VALUES ('idle-sub', 'root-1', 'CASCADE_RUN_STATUS_IDLE', 0);
+      INSERT INTO conversation_summaries VALUES ('killed-sub', 'root-1', 'CASCADE_RUN_STATUS_RUNNING', 1);
+      """
+    #expect(sqlite3_exec(opened, setupSQL, nil, nil, nil) == SQLITE_OK)
+    sqlite3_close(opened)
+
+    let pid = getpid()
+    let store = SessionStore()
+    let quietPane = "done\n? for shortcuts\n"
+    let source = AgySource(
+      home: home,
+      discover: { [AgyProcess(pid: pid, tty: "/dev/ttys099", cwd: "/work/app")] },
+      lookupPane: { _ in "%9" },
+      capturePane: { _ in quietPane })
+
+    // Even without prior parent hooks on this PID, nested helper-1 resolves to root-1.
+    let workerEvent = try source.normalize(
+      HookEnvelope(
+        source: "agy", agentPid: pid,
+        payload: .object([
+          "hookEventName": .string("PreInvocation"), "conversationId": .string("worker-1"),
+        ])))
+    #expect(workerEvent.sessionId == "root-1" && workerEvent.agentId == "worker-1")
+
+    let helperEvent = try source.normalize(
+      HookEnvelope(
+        source: "agy", agentPid: pid,
+        payload: .object([
+          "hookEventName": .string("PreInvocation"), "conversationId": .string("helper-1"),
+        ])))
+    #expect(helperEvent.sessionId == "root-1" && helperEvent.agentId == "helper-1")
+
+    // Reconcile syncs runningSubagents = 2 (worker-1 + helper-1) and keeps .working despite quiet pane.
+    let staleAt = Date().addingTimeInterval(-(AgySource.quietTurnSeconds + 5))
+    try store.apply(
+      AgentEvent(
+        kind: .agy, sessionId: "root-1", agentPid: pid, cwd: "/work/app", at: staleAt,
+        type: .promptSubmitted, terminal: TerminalInfo(tmuxPane: "%9", tty: "/dev/ttys099")))
+    try await source.reconcile(store: store)
+
+    let row = try #require(store.sessions.first)
+    #expect(row.runningSubagents == 2)
+    #expect(row.state == .working)
+  }
+
+  @Test @MainActor func reconcileCountsWorkingSwarmMembersFromMembersJSON() async throws {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let membersURL = AgySource.brainDirectory(home: home)
+      .appendingPathComponent("root-swarm/.system_generated/swarm/members.json")
+    try FileManager.default.createDirectory(
+      at: membersURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+    let activeMembers = """
+      {
+        "members": {
+          "coordinator": {"conversation_id": "root-swarm", "role": "coordinator", "phase": "RUNNING", "wake_mode": "working", "killed": false},
+          "w1": {"conversation_id": "c1", "role": "worker", "phase": "RUNNING", "wake_mode": "working", "killed": false},
+          "w2": {"conversation_id": "c2", "role": "worker", "phase": "RUNNING", "wake_mode": "working", "killed": false},
+          "monitor": {"conversation_id": "c3", "role": "worker", "phase": "RUNNING", "wake_mode": "mentions", "killed": false},
+          "done-worker": {"conversation_id": "c4", "role": "worker", "phase": "KILLED", "wake_mode": "working", "killed": true}
+        }
+      }
+      """
+    try Data(activeMembers.utf8).write(to: membersURL)
+
+    let pid = getpid()
+    let store = SessionStore()
+    let source = AgySource(
+      home: home,
+      discover: { [AgyProcess(pid: pid, tty: "/dev/ttys098", cwd: "/work/app")] },
+      lookupPane: { _ in nil })
+    try store.apply(
+      AgentEvent(kind: .agy, sessionId: "root-swarm", agentPid: pid, cwd: "/work/app", type: .promptSubmitted))
+
+    try await source.reconcile(store: store)
+    #expect(store.sessions.first?.runningSubagents == 2)
+
+    let settledMembers = """
+      {
+        "members": {
+          "coordinator": {"conversation_id": "root-swarm", "role": "coordinator", "phase": "RUNNING", "wake_mode": "mentions", "killed": false},
+          "w1": {"conversation_id": "c1", "role": "worker", "phase": "KILLED", "wake_mode": "working", "killed": true},
+          "monitor": {"conversation_id": "c3", "role": "worker", "phase": "RUNNING", "wake_mode": "mentions", "killed": false}
+        }
+      }
+      """
+    try Data(settledMembers.utf8).write(to: membersURL)
+    try await source.reconcile(store: store)
+    #expect(store.sessions.first?.runningSubagents == 0)
   }
 }

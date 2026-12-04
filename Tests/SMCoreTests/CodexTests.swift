@@ -1,4 +1,5 @@
 import Foundation
+import SMProtocol
 import Testing
 
 @testable import SMCore
@@ -169,9 +170,9 @@ import Testing
     #expect(CodexRolloutIndex.find(for: byDirectory, after: Date().addingTimeInterval(60), root: root) == nil)
   }
 
-  @Test func rolloutIndexPrunesHistoricalDateDirectories() throws {
+  @Test func rolloutIndexFindsResumedRolloutInHistoricalDateDirectory() throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(
-      "sm-codex-prune-\(UUID().uuidString.prefix(8))")
+      "sm-codex-resumed-\(UUID().uuidString.prefix(8))")
     let oldDay = root.appendingPathComponent("2025/01/01")
     let today = Calendar.current.dateComponents([.year, .month, .day], from: Date())
     let todayPath = String(
@@ -181,14 +182,20 @@ import Testing
     try FileManager.default.createDirectory(at: newDay, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: root) }
 
-    let oldFile = oldDay.appendingPathComponent("rollout-old.jsonl")
+    let resumedFile = oldDay.appendingPathComponent("rollout-resumed.jsonl")
+    let staleFile = oldDay.appendingPathComponent("rollout-stale.jsonl")
     let newFile = newDay.appendingPathComponent("rollout-new.jsonl")
-    try Data("{}".utf8).write(to: oldFile)
+    try Data("{}".utf8).write(to: resumedFile)
+    try Data("{}".utf8).write(to: staleFile)
     try Data("{}".utf8).write(to: newFile)
+    try FileManager.default.setAttributes(
+      [.modificationDate: Date().addingTimeInterval(-172_800)], ofItemAtPath: staleFile.path)
 
     let since = Date().addingTimeInterval(-3600)
-    let recent = CodexRolloutIndex.recentRollouts(root: root, since: since)
-    #expect(recent.map(\.lastPathComponent) == ["rollout-new.jsonl"])
+    let recent = CodexRolloutIndex.recentRollouts(root: root, since: since).map(\.lastPathComponent)
+    #expect(recent.contains("rollout-resumed.jsonl"))
+    #expect(recent.contains("rollout-new.jsonl"))
+    #expect(!recent.contains("rollout-stale.jsonl"))
   }
 
   @Test @MainActor func scannedRowsStayUntilProcessExitsAndYieldToHooks() throws {
@@ -484,5 +491,140 @@ import Testing
     #expect(row2.id == "codex:27234" && row2.state == .working)
     #expect(store2.sessions.count == 1)
     #expect(store2.lastError == nil)
+  }
+
+  @Test func rolloutIndexSkipsSubagentsSettingsOnlyAndAmbiguousCWDs() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "sm-codex-filter-\(UUID().uuidString.prefix(8))")
+    let day = root.appendingPathComponent("2026/12/02")
+    try FileManager.default.createDirectory(at: day, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let subagent = day.appendingPathComponent("rollout-2026-12-02T10-00-00-sub.jsonl")
+    try Data(
+      (#"{"type":"session_meta","payload":{"id":"sub","cwd":"/work/ModelRelay","parent_thread_id":"main"}}"#
+        + "\n").utf8
+    ).write(to: subagent)
+
+    let settingsOnly = day.appendingPathComponent("rollout-2026-12-02T10-00-01-empty.jsonl")
+    try Data(
+      (#"{"type":"session_meta","payload":{"id":"empty","cwd":"/work/ModelRelay"}}"# + "\n"
+        + #"{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"empty"}}"#
+        + "\n").utf8
+    ).write(to: settingsOnly)
+
+    let process = CodexProcess(pid: 99684, tty: "/dev/ttys001", cwd: "/work/ModelRelay", startTime: nil)
+    #expect(CodexRolloutIndex.find(for: process, root: root) == nil)
+
+    let real = day.appendingPathComponent("rollout-2026-12-02T10-00-02-real.jsonl")
+    try Data(
+      (#"{"type":"session_meta","payload":{"id":"real","cwd":"/work/ModelRelay"}}"# + "\n").utf8
+    ).write(to: real)
+
+    #expect(CodexRolloutIndex.find(for: process, root: root)?.sessionID == "real")
+    #expect(CodexRolloutIndex.find(for: process, excluding: ["real"], root: root) == nil)
+
+    let twoSameCwd = [
+      CodexProcess(pid: 101, tty: "/dev/ttys001", cwd: "/work/ModelRelay", startTime: nil),
+      CodexProcess(pid: 102, tty: "/dev/ttys002", cwd: "/work/ModelRelay", startTime: nil),
+    ]
+    #expect(CodexRolloutIndex.matches(for: twoSameCwd, after: [:], excluding: [], root: root).isEmpty)
+  }
+
+  @Test @MainActor func daemonRestartReassociatesSameDirectoryTUIsAndIgnoresStraySessionEnd() throws {
+    let store = SessionStore()
+    let base = Date()
+    let procA = CodexProcess(
+      pid: 99684, tty: "/dev/ttys001", cwd: "/work/ModelRelay", startTime: base,
+      resumeID: "01a1ed85")
+    let procB = CodexProcess(
+      pid: 39540, tty: "/dev/ttys002", cwd: "/work/ModelRelay", startTime: base)
+
+    store.upsertScannedCodex(
+      procA, sessionID: "01a1ed85", rolloutPath: "/a.jsonl", tmuxPane: "%1", running: false,
+      now: base)
+    store.upsertScannedCodex(
+      procB, sessionID: "01a22b98", rolloutPath: "/b.jsonl", tmuxPane: "%2", running: false,
+      now: base)
+
+    // Daemon restart sends SessionEnd to both running TUIs.
+    try store.apply(
+      AgentEvent(
+        kind: .codex, sessionId: "01a1ed85", agentPid: nil, cwd: "/work/ModelRelay",
+        at: base.addingTimeInterval(10), type: .sessionEnd(reason: "other")))
+    try store.apply(
+      AgentEvent(
+        kind: .codex, sessionId: "01a22b98", agentPid: nil, cwd: "/work/ModelRelay",
+        at: base.addingTimeInterval(10), type: .sessionEnd(reason: "other")))
+
+    // Reconcile sees both processes still alive and resets them to pending, preserving previousSessionId.
+    store.upsertScannedCodex(
+      procA, sessionID: nil, rolloutPath: nil, tmuxPane: nil, running: nil,
+      now: base.addingTimeInterval(11))
+    store.upsertScannedCodex(
+      procB, sessionID: nil, rolloutPath: nil, tmuxPane: nil, running: nil,
+      now: base.addingTimeInterval(11))
+    #expect(store.byID["codex:99684"]?.previousSessionId == "01a1ed85")
+    #expect(store.byID["codex:39540"]?.previousSessionId == "01a22b98")
+
+    // A stray/duplicate SessionEnd must not attach to a pending TUI.
+    try store.apply(
+      AgentEvent(
+        kind: .codex, sessionId: "01a1ed85", agentPid: nil, cwd: "/work/ModelRelay",
+        at: base.addingTimeInterval(12), type: .sessionEnd(reason: "other")))
+    #expect(store.byID["codex:99684"]?.state == .idle)
+    #expect(store.byID["codex:99684"]?.currentSessionId == "pending-99684")
+    store.remove("codex:sid:01a1ed85")
+
+    // Later daemon hooks for 01a1ed85 re-associate unambiguously with codex:99684.
+    try store.apply(
+      AgentEvent(
+        kind: .codex, sessionId: "01a1ed85", agentPid: nil, cwd: "/work/ModelRelay",
+        at: base.addingTimeInterval(20), type: .sessionStart(reason: nil),
+        terminal: TerminalInfo(termProgram: CodexSource.desktopProgram)))
+    let rowA = try store.apply(
+      AgentEvent(
+        kind: .codex, sessionId: "01a1ed85", agentPid: nil, cwd: "/work/ModelRelay",
+        at: base.addingTimeInterval(21), type: .promptSubmitted,
+        terminal: TerminalInfo(termProgram: CodexSource.desktopProgram)))
+    #expect(store.sessions.count == 2)
+    #expect(rowA.id == "codex:99684" && rowA.currentSessionId == "01a1ed85" && rowA.state == .working)
+    #expect(rowA.terminal.tty == "/dev/ttys001" && rowA.terminal.tmuxPane == "%1")
+    #expect(rowA.terminal.termProgram == nil)
+    #expect(store.byID["codex:39540"]?.currentSessionId == "pending-39540")
+  }
+
+  @Test @MainActor func previousSessionIdMergesExistingSessionIDRowIntoProcessScanRow() throws {
+    let usage = SessionUsage(
+      total: TokenUsage(input: 1000, output: 200), model: "gpt-6.2-astra",
+      contextTokens: 36_000, contextWindow: 100_000)
+    for guessedID in [nil, "wrong-empty-id"] {
+      let store = SessionStore()
+      let base = Date()
+      try store.apply(
+        AgentEvent(
+          kind: .codex, sessionId: "01a1ed85", agentPid: nil, cwd: "/work/ModelRelay",
+          at: base.addingTimeInterval(5), type: .promptSubmitted,
+          terminal: TerminalInfo(termProgram: CodexSource.desktopProgram)))
+      store.applyUsage(usage, id: "codex:sid:01a1ed85", sessionID: "01a1ed85")
+
+      let proc = CodexProcess(
+        pid: 99684, tty: "/dev/ttys001", cwd: "/work/ModelRelay", startTime: base,
+        resumeID: "01a1ed85")
+      store.upsertScannedCodex(
+        proc, sessionID: guessedID, rolloutPath: nil, tmuxPane: "%1", running: false,
+        now: base.addingTimeInterval(10))
+      #expect(store.sessions.count == 2)
+
+      store.mergeSessionIDDuplicates()
+      let merged = try #require(store.sessions.first)
+      #expect(store.sessions.count == 1)
+      #expect(merged.id == "codex:99684")
+      #expect(merged.currentSessionId == "01a1ed85")
+      #expect(merged.state == .working && merged.source == .hooks)
+      #expect(merged.usage == usage)
+      #expect(merged.terminal.tty == "/dev/ttys001" && merged.terminal.tmuxPane == "%1")
+      #expect(merged.terminal.termProgram == nil)
+    }
   }
 }
