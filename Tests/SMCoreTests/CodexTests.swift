@@ -627,4 +627,30 @@ import Testing
       #expect(merged.terminal.termProgram == nil)
     }
   }
+
+  @Test func bashPreToolUseAllowsEmptyOrMissingCommand() throws {
+    let source = CodexSource()
+    let inputs: [JSONValue] = [
+      .object(["command": .string("")]),
+      .object([:]),
+      .object(["command": .string("   ")]),
+      .null,
+    ]
+    for (index, toolInput) in inputs.enumerated() {
+      let envelope = HookEnvelope(
+        source: "codex", receivedAt: 1_000_000 + Double(index * 1000), agentPid: 4097,
+        env: ["TTY": "/dev/ttys001"],
+        payload: .object([
+          "session_id": .string("codex-s1"),
+          "hook_event_name": .string("PreToolUse"),
+          "tool_name": .string("Bash"),
+          "tool_input": toolInput,
+        ]))
+      let event = try source.normalize(envelope)
+      #expect(event.type == .toolStart(name: "Bash", summary: nil))
+      let session = try SessionReducer.reduce(nil, event)
+      #expect(session.state == .working)
+      #expect(session.currentTool == "Bash")
+    }
+  }
 }

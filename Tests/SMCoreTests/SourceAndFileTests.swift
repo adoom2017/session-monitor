@@ -71,6 +71,43 @@ import Testing
     }
   }
 
+  @Test func preToolUseSummaryHandlesEmptyMissingAndInvalidInputs() throws {
+    let source = ClaudeSource()
+    func normalize(tool: String, input: JSONValue?) throws -> AgentEvent {
+      var fields: [String: JSONValue] = [
+        "session_id": .string("id"),
+        "hook_event_name": .string("PreToolUse"),
+        "tool_name": .string(tool),
+      ]
+      if let input { fields["tool_input"] = input }
+      return try source.normalize(HookEnvelope(source: "claude", agentPid: 1, payload: .object(fields)))
+    }
+
+    for input in [JSONValue.object(["command": .string("")]), .object([:]), .null] {
+      #expect(try normalize(tool: "Bash", input: input).type == .toolStart(name: "Bash", summary: nil))
+    }
+    for input in [JSONValue.object(["file_path": .string("")]), .object([:]), .null] {
+      #expect(try normalize(tool: "Read", input: input).type == .toolStart(name: "Read", summary: nil))
+    }
+
+    #expect(
+      try normalize(tool: "Bash", input: .object(["command": .string("ls -la")])).type
+        == .toolStart(name: "Bash", summary: "ls -la"))
+    #expect(
+      try normalize(tool: "Read", input: .object(["file_path": .string("/tmp/a.swift")])).type
+        == .toolStart(name: "Read", summary: "a.swift"))
+
+    #expect(throws: MonitorError.self) {
+      _ = try normalize(tool: "Bash", input: .string("not-an-object"))
+    }
+    #expect(throws: MonitorError.self) {
+      _ = try normalize(tool: "Bash", input: .object(["command": .number(123)]))
+    }
+    #expect(throws: MonitorError.self) {
+      _ = try normalize(tool: "Read", input: .object(["file_path": .number(123)]))
+    }
+  }
+
   @Test func sessionFilesStrictlyReportMalformedFields() throws {
     let file = try ClaudeSessionFile.parse(
       Data(

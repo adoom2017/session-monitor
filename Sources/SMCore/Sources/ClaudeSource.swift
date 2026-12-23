@@ -106,15 +106,23 @@ public enum HookNormalizer {
     case "UserPromptSubmit": type = .promptSubmitted
     case "PreToolUse":
       let tool = try p.requiredString("tool_name")
-      if let input = p["tool_input"], input.object == nil {
+      let input = p["tool_input"].flatMap { $0 == .null ? nil : $0 }
+      if let input, input.object == nil {
         throw MonitorError.invalid("tool_input must be an object")
       }
       var summary: String?
-      if tool == "Bash", let input = p["tool_input"] {
-        summary = singleLine(try input.requiredString("command"), limit: 80)
+      if tool == "Bash", let command = try input?.optionalString("command") {
+        let text = singleLine(command, limit: 80)
+        if !text.isEmpty { summary = text }
       }
-      if ["Read", "Edit", "Write"].contains(tool), let input = p["tool_input"] {
-        summary = URL(fileURLWithPath: try input.requiredString("file_path")).lastPathComponent
+      if ["Read", "Edit", "Write"].contains(tool),
+        let path = try input?.optionalString("file_path")
+      {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+          let name = URL(fileURLWithPath: trimmed).lastPathComponent
+          if !name.isEmpty { summary = name }
+        }
       }
       type = .toolStart(name: tool, summary: summary)
     case "PostToolUse": type = .toolEnd(name: try p.requiredString("tool_name"))
