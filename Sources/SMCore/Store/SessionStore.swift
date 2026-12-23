@@ -400,16 +400,16 @@ import Observation
   }
 
   /// A turn ended without a hook (Codex/Agy Esc interrupt or permission deny) or its Stop was missed.
-  public func applyExternalTurnEnd(id: String, aborted: Bool, at: Date) {
+  public func applyExternalTurnEnd(id: String, aborted: Bool, at: Date, source: String? = nil) {
     guard let s = byID[id] else { return }
     let event = AgentEvent(
       kind: s.kind, sessionId: s.currentSessionId, agentPid: s.pid, at: at,
       type: aborted ? .interrupted : .stop)
-    let source = s.kind == .agy ? "终端窗格" : "rollout"
+    let label = source ?? (s.kind == .agy ? "终端窗格" : "rollout")
     do {
       byID[id] = try SessionReducer.reduce(s, event)
-      recordDiagnostic("会话 \(id) 的回合已\(aborted ? "被中断" : "结束")但没有 hook 事件，已按 \(source) 修正。")
-    } catch { report(error, context: "按 \(source) 修正会话状态失败") }
+      recordDiagnostic("会话 \(id) 的回合已\(aborted ? "被中断" : "结束")但没有 hook 事件，已按 \(label) 修正。")
+    } catch { report(error, context: "按 \(label) 修正会话状态失败") }
   }
 
   /// How long hooks must be quiet before the Claude session file may correct the state.

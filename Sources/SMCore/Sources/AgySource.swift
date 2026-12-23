@@ -167,6 +167,39 @@ public struct AgySource: AgentSource {
       {
         return .working
       }
+      if !tail.contains(where: { $0.contains("esc to cancel") }),
+        let above = lineAboveInputBox(in: tail),
+        above.contains("Interrupted · What should Antigravity CLI do instead?")
+      {
+        return .idle
+      }
+    }
+    return nil
+  }
+
+  private static func isInputRule(_ line: String) -> Bool {
+    let trimmed = line.trimmingCharacters(in: .whitespaces)
+    return trimmed.count >= 20 && trimmed.allSatisfy { $0 == "─" }
+  }
+
+  private static func lineAboveInputBox(in tail: [String]) -> String? {
+    for bottomRule in stride(from: tail.count - 1, through: 0, by: -1) {
+      if tail.count - 1 - bottomRule > 6 { break }
+      guard isInputRule(tail[bottomRule]) else { continue }
+      let minTop = max(0, bottomRule - 8)
+      for topRule in stride(from: bottomRule - 1, through: minTop, by: -1) {
+        guard isInputRule(tail[topRule]) else { continue }
+        let inside = tail[(topRule + 1)..<bottomRule]
+        if let firstNonEmpty = inside.first(where: {
+          !$0.trimmingCharacters(in: .whitespaces).isEmpty
+        }) {
+          let trimmed = firstNonEmpty.trimmingCharacters(in: .whitespaces)
+          if trimmed == ">" || trimmed.hasPrefix("> ") {
+            return tail[..<topRule].last { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+          }
+        }
+        break
+      }
     }
     return nil
   }
@@ -203,24 +236,31 @@ public struct AgySource: AgentSource {
       $0.kind == .agy && $0.state != .ended
         && !$0.currentSessionId.hasPrefix(SessionStore.pendingSessionPrefix)
     }
+    let dbStatuses: [String: AgySubagentIndex.ConversationStatus]
     if !liveAgy.isEmpty {
-      let counts = subagents.runningCounts(
+      let reconcileState = subagents.reconcileState(
         for: Set(liveAgy.map(\.currentSessionId)), home: home)
       for session in liveAgy {
         await store.setRunningSubagents(
-          counts[session.currentSessionId] ?? 0, id: session.id,
+          reconcileState.runningSubagents[session.currentSessionId] ?? 0, id: session.id,
           sessionID: session.currentSessionId)
       }
+      dbStatuses = reconcileState.rootStatuses
+    } else {
+      dbStatuses = [:]
     }
     // Re-read: the liveness pass may have ended sessions, which must not be revived below.
     for session in await store.sessions
-    where session.kind == .agy && session.terminal.tmuxPane != nil
+    where session.kind == .agy
       && (session.state == .needsPermission
         || ([.working, .needsInput].contains(session.state)
           && now.timeIntervalSince(session.lastEventAt) >= Self.quietTurnSeconds))
     {
-      guard let plain = try? await capturePane(session) else { continue }
-      switch Self.classifyQuietPane(plain) {
+      let dbStatus = dbStatuses[session.currentSessionId]
+      let plain = session.terminal.tmuxPane != nil ? (try? await capturePane(session)) : nil
+      let paneState = plain.flatMap(Self.classifyQuietPane)
+      let hasMenu = plain.map { !PaneMenuParser.parse($0).isEmpty } ?? false
+      switch paneState {
       case .needsPermission(let message):
         if session.state == .working {
           await store.applyExternalPermission(id: session.id, message: message, at: now)
@@ -230,11 +270,16 @@ public struct AgySource: AgentSource {
           await store.applyExternalPermissionApproved(id: session.id, at: now)
         }
       case .idle:
-        if session.runningSubagents == 0 {
+        if session.runningSubagents == 0 && dbStatus != .notFullyIdle {
           await store.applyExternalTurnEnd(id: session.id, aborted: true, at: now)
         }
       case nil:
-        break
+        guard !hasMenu else { break }
+        if dbStatus == .idle && session.runningSubagents == 0 {
+          await store.applyExternalTurnEnd(id: session.id, aborted: true, at: now, source: "会话数据库")
+        } else if dbStatus == .running && session.state == .needsPermission && plain != nil {
+          await store.applyExternalPermissionApproved(id: session.id, at: now)
+        }
       }
     }
   }
@@ -413,8 +458,19 @@ final class AgySubagentIndex: @unchecked Sendable {
     return nil
   }
 
-  func runningCounts(for roots: Set<String>, home: URL) -> [String: Int] {
-    var counts: [String: Int] = [:]
+  enum ConversationStatus: Sendable, Equatable {
+    case idle
+    case running
+    case notFullyIdle
+  }
+
+  struct ReconcileState: Sendable {
+    var runningSubagents: [String: Int] = [:]
+    var rootStatuses: [String: ConversationStatus] = [:]
+  }
+
+  func reconcileState(for roots: Set<String>, home: URL) -> ReconcileState {
+    var state = ReconcileState()
     let dbURL = databaseURL(home: home)
     if FileManager.default.fileExists(atPath: dbURL.path), let db = openReadOnlyDatabase(dbURL) {
       defer { sqlite3_close(db) }
@@ -450,7 +506,23 @@ final class AgySubagentIndex: @unchecked Sendable {
             root = nil
           }
           if let root, roots.contains(root) {
-            counts[root, default: 0] += 1
+            state.runningSubagents[root, default: 0] += 1
+          }
+        }
+      }
+      var statusStmt: OpaquePointer?
+      let fullSQL =
+        "SELECT status, not_fully_idle, killed FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1"
+      let fallbackSQL =
+        "SELECT status, 0, killed FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1"
+      let hasStatus =
+        sqlite3_prepare_v2(db, fullSQL, -1, &statusStmt, nil) == SQLITE_OK
+        || sqlite3_prepare_v2(db, fallbackSQL, -1, &statusStmt, nil) == SQLITE_OK
+      defer { if hasStatus { sqlite3_finalize(statusStmt) } }
+      if hasStatus, let statusStmt {
+        for root in roots {
+          if let status = rootStatus(for: root, stmt: statusStmt) {
+            state.rootStatuses[root] = status
           }
         }
       }
@@ -458,10 +530,35 @@ final class AgySubagentIndex: @unchecked Sendable {
     for root in roots {
       let working = workingSwarmMemberCount(root: root, home: home)
       if working > 0 {
-        counts[root] = max(counts[root] ?? 0, working)
+        state.runningSubagents[root] = max(state.runningSubagents[root] ?? 0, working)
       }
     }
-    return counts
+    return state
+  }
+
+  private func rootStatus(for conversationID: String, stmt: OpaquePointer) -> ConversationStatus? {
+    defer {
+      sqlite3_reset(stmt)
+      sqlite3_clear_bindings(stmt)
+    }
+    return conversationID.withCString { cStr in
+      guard sqlite3_bind_text(stmt, 1, cStr, -1, nil) == SQLITE_OK,
+        sqlite3_step(stmt) == SQLITE_ROW
+      else { return nil }
+      let killed = sqlite3_column_int(stmt, 2) != 0
+      if killed { return .idle }
+      guard let statusPtr = sqlite3_column_text(stmt, 0) else { return nil }
+      let status = String(cString: statusPtr)
+      let notFullyIdle = sqlite3_column_int(stmt, 1) != 0
+      switch status {
+      case "CASCADE_RUN_STATUS_RUNNING", "CASCADE_RUN_STATUS_BUSY":
+        return .running
+      case "CASCADE_RUN_STATUS_IDLE":
+        return notFullyIdle ? .notFullyIdle : .idle
+      default:
+        return nil
+      }
+    }
   }
 
   private func cacheParent(_ parent: String, for child: String, pid: Int32?) {

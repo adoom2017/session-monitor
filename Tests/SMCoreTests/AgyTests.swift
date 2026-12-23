@@ -831,4 +831,152 @@ import Testing
     try await source.reconcile(store: store)
     #expect(store.sessions.first?.runningSubagents == 0)
   }
+
+  @Test func classifyQuietPaneDetectsInterruptedAboveInputBoxWithoutFooterHints() {
+    let interruptedWithoutFooter = """
+      ────────────────────────────────────────────────────────────
+      > git status
+
+        ⎿  Interrupted · What should Antigravity CLI do instead?
+      ────────────────────────────────────────────────────────────────────────────────────
+      >
+      ────────────────────────────────────────────────────────────────────────────────────
+      """
+    #expect(AgySource.classifyQuietPane(interruptedWithoutFooter) == .idle)
+
+    let interruptedWithSwarmBar = """
+        ⎿  Interrupted · What should Antigravity CLI do instead?
+      ────────────────────────────────────────────────────────────────────────────────────
+      >
+      ────────────────────────────────────────────────────────────────────────────────────
+        ● Swarm(Feature)  Done · 26 posts · alt+s board · alt+x dismiss
+      ────────────────────────────────────────────────────────────────────────────────────
+      """
+    #expect(AgySource.classifyQuietPane(interruptedWithSwarmBar) == .idle)
+
+    let newTurnAfterPreviousInterrupt = """
+        ⎿  Interrupted · What should Antigravity CLI do instead?
+      ────────────────────────────────────────────────────────────────────────────────────
+      > git status
+      ○ Thought for 2.1s
+      ⣻ Running command...
+      ────────────────────────────────────────────────────────────────────────────────────
+      >
+      ────────────────────────────────────────────────────────────────────────────────────
+      """
+    #expect(AgySource.classifyQuietPane(newTurnAfterPreviousInterrupt) == nil)
+  }
+
+  @Test @MainActor func reconcileUsesConversationSummariesDBForQuietAndPermissionStates()
+    async throws
+  {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let dbURL = home.appendingPathComponent(".gemini/antigravity-cli/conversation_summaries.db")
+    try FileManager.default.createDirectory(
+      at: dbURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+    var db: OpaquePointer?
+    #expect(sqlite3_open(dbURL.path, &db) == SQLITE_OK)
+    let opened = try #require(db)
+    let setupSQL = """
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        parent_conversation_id TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT '',
+        not_fully_idle INTEGER NOT NULL DEFAULT 0,
+        killed INTEGER NOT NULL DEFAULT 0
+      );
+      INSERT INTO conversation_summaries VALUES ('conv-idle', '', 'CASCADE_RUN_STATUS_IDLE', 0, 0);
+      INSERT INTO conversation_summaries VALUES ('conv-running', '', 'CASCADE_RUN_STATUS_RUNNING', 1, 0);
+      INSERT INTO conversation_summaries VALUES ('conv-not-idle', '', 'CASCADE_RUN_STATUS_IDLE', 1, 0);
+      """
+    #expect(sqlite3_exec(opened, setupSQL, nil, nil, nil) == SQLITE_OK)
+    sqlite3_close(opened)
+
+    let pid = getpid()
+    let staleAt = Date().addingTimeInterval(-(AgySource.quietTurnSeconds + 5))
+    let noHintScreen = """
+      ────────────────────────────────────────────────────────────────────────────────────
+      >
+      ────────────────────────────────────────────────────────────────────────────────────
+      """
+
+    // 1. Quiet .working tmux session without footer hints -> .idle when DB is IDLE + not_fully_idle=0.
+    let tmuxStore = SessionStore()
+    try tmuxStore.apply(
+      AgentEvent(
+        kind: .agy, sessionId: "conv-idle", agentPid: pid, cwd: "/work/app", at: staleAt,
+        type: .promptSubmitted, terminal: TerminalInfo(tmuxPane: "%3", tty: "/dev/ttys004")))
+    try await AgySource(home: home, discover: { [] }, capturePane: { _ in noHintScreen })
+      .reconcile(store: tmuxStore)
+    let tmuxRow = try #require(tmuxStore.sessions.first)
+    #expect(tmuxRow.state == .idle && !tmuxRow.unread)
+
+    // 2. Non-tmux quiet .working session -> .idle when DB is IDLE + not_fully_idle=0.
+    let nonTmuxStore = SessionStore()
+    try nonTmuxStore.apply(
+      AgentEvent(
+        kind: .agy, sessionId: "conv-idle", agentPid: pid, cwd: "/work/app", at: staleAt,
+        type: .promptSubmitted, terminal: TerminalInfo(tty: "/dev/ttys004")))
+    try await AgySource(home: home, discover: { [] }).reconcile(store: nonTmuxStore)
+    let nonTmuxRow = try #require(nonTmuxStore.sessions.first)
+    #expect(nonTmuxRow.state == .idle && !nonTmuxRow.unread)
+
+    // 3. Stays .working while DB reports RUNNING or not_fully_idle=1, or before quietTurnSeconds.
+    for (sid, at) in [
+      ("conv-running", staleAt), ("conv-not-idle", staleAt), ("conv-idle", Date()),
+    ] {
+      let s = SessionStore()
+      try s.apply(
+        AgentEvent(
+          kind: .agy, sessionId: sid, agentPid: pid, cwd: "/work/app", at: at,
+          type: .promptSubmitted, terminal: TerminalInfo(tmuxPane: "%3", tty: "/dev/ttys004")))
+      try await AgySource(home: home, discover: { [] }, capturePane: { _ in noHintScreen })
+        .reconcile(store: s)
+      #expect(s.sessions.first?.state == .working, "expected working for \(sid)")
+    }
+
+    // 4. Active ask_question menu keeps .needsInput even if DB reports IDLE; clears once menu is gone.
+    let askScreen = """
+      Question 1/1: Tea or Coffee?
+      > 1. Tea
+        2. Coffee
+      ────────────────────────────────────────────────────────────────────────────────────
+      """
+    let inputStore = SessionStore()
+    try inputStore.apply(
+      AgentEvent(
+        kind: .agy, sessionId: "conv-idle", agentPid: pid, cwd: "/work/app", at: staleAt,
+        type: .toolStart(name: "ask_question", summary: "Tea or Coffee?"),
+        terminal: TerminalInfo(tmuxPane: "%3", tty: "/dev/ttys004")))
+    try await AgySource(home: home, discover: { [] }, capturePane: { _ in askScreen })
+      .reconcile(store: inputStore)
+    #expect(inputStore.sessions.first?.state == .needsInput)
+    try await AgySource(home: home, discover: { [] }, capturePane: { _ in noHintScreen })
+      .reconcile(store: inputStore)
+    #expect(inputStore.sessions.first?.state == .idle)
+
+    // 5. .needsPermission without `esc to cancel` footer recovers to .working when DB is RUNNING
+    //    and to .idle when DB is IDLE.
+    let permApprovedStore = SessionStore()
+    try permApprovedStore.apply(
+      AgentEvent(
+        kind: .agy, sessionId: "conv-running", agentPid: pid, cwd: "/work/app", at: Date(),
+        type: .permissionRequested(tool: nil, message: "echo hi"),
+        terminal: TerminalInfo(tmuxPane: "%3", tty: "/dev/ttys004")))
+    try await AgySource(home: home, discover: { [] }, capturePane: { _ in noHintScreen })
+      .reconcile(store: permApprovedStore)
+    #expect(permApprovedStore.sessions.first?.state == .working)
+
+    let permDeniedStore = SessionStore()
+    try permDeniedStore.apply(
+      AgentEvent(
+        kind: .agy, sessionId: "conv-idle", agentPid: pid, cwd: "/work/app", at: Date(),
+        type: .permissionRequested(tool: nil, message: "echo hi"),
+        terminal: TerminalInfo(tmuxPane: "%3", tty: "/dev/ttys004")))
+    try await AgySource(home: home, discover: { [] }, capturePane: { _ in noHintScreen })
+      .reconcile(store: permDeniedStore)
+    #expect(permDeniedStore.sessions.first?.state == .idle)
+  }
 }
